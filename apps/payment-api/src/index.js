@@ -511,5 +511,30 @@ export function startServer(port = null, customDb = null) {
 
 // Auto-run if executed directly as main script
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  startServer();
+  const srvPromise = Promise.resolve(startServer());
+  let shuttingDown = false;
+  const handleSignal = async (sig) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[Payment API] Received ${sig}; shutting down gracefully...`);
+    const forceTimer = setTimeout(() => process.exit(1), 12_000);
+    if (typeof forceTimer.unref === 'function') forceTimer.unref();
+    try {
+      const inst = await srvPromise;
+      if (inst && typeof inst.close === 'function') {
+        await inst.close();
+      }
+      clearTimeout(forceTimer);
+      process.exit(0);
+    } catch (err) {
+      console.error('[Payment API] Shutdown error:', err?.message || err);
+      process.exit(1);
+    }
+  };
+  process.on('SIGTERM', () => {
+    handleSignal('SIGTERM');
+  });
+  process.on('SIGINT', () => {
+    handleSignal('SIGINT');
+  });
 }

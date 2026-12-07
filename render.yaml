@@ -3,7 +3,7 @@ services:
   - type: web
     name: youpi-pg-api
     runtime: node
-    plan: free
+    plan: starter
     buildCommand: npm ci && npm run build
     startCommand: npm run db:migrate && npm run start:prod:api
     healthCheckPath: /api/v2/health/live
@@ -14,6 +14,9 @@ services:
 
       - key: NODE_ENV
         value: production
+
+      - key: YOUPI_REQUIRE_POSTGRES
+        value: "true"
 
       - key: YOUPI_BIND_HOST
         value: 0.0.0.0
@@ -27,7 +30,22 @@ services:
       - key: DIRECT_DATABASE_URL
         sync: false
 
+      - key: PG_POOL_MAX
+        value: "10"
+
+      - key: PG_POOL_MIN
+        value: "1"
+
       - key: OUTBOX_WORKER_ENABLED
+        value: "true"
+
+      - key: OUTBOX_WORKER_POLL_MS
+        value: "2000"
+
+      - key: OUTBOX_LEASE_SECONDS
+        value: "45"
+
+      - key: GMAIL_OBSERVER_POLL_ENABLED
         value: "true"
 
       - key: HOSTED_CHECKOUT_ENABLED
@@ -36,11 +54,17 @@ services:
       - key: YOUPI_ALLOW_PRIVATE_WEBHOOKS
         value: "false"
 
+      - key: YOUPI_ALLOW_SINGLE_INSTANCE_RATE_LIMIT
+        value: "false"
+
       - key: PAYMENT_ACTIVE_WINDOW_MS
         value: "300000"
 
       - key: WEBHOOK_MAX_RETRIES
         value: "8"
+
+      - key: RATE_LIMIT_KEY_PREFIX
+        value: "youpi:prod:rl:"
 
       - key: ENCRYPTION_MASTER_KEY
         sync: false
@@ -49,6 +73,12 @@ services:
         sync: false
 
       - key: STATUS_TOKEN_KEY
+        sync: false
+
+      - key: DEVICE_CREDENTIAL_KEY
+        sync: false
+
+      - key: BLIND_INDEX_KEY
         sync: false
 
       - key: ADMIN_API_TOKEN
@@ -67,6 +97,27 @@ services:
         sync: false
 
       - key: RATE_LIMIT_REDIS_REST_TOKEN
+        sync: false
+
+      - key: YOUPI_PUBLIC_BASE_URL
+        sync: false
+
+      - key: STAYKOSH_APP_URL
+        sync: false
+
+      - key: YOUPI_ALLOWED_ORIGINS
+        sync: false
+
+      - key: YOUPI_ALLOWED_RETURN_ORIGINS
+        sync: false
+
+      - key: GOOGLE_OAUTH_CLIENT_ID
+        sync: false
+
+      - key: GOOGLE_OAUTH_CLIENT_SECRET
+        sync: false
+
+      - key: GOOGLE_OAUTH_REDIRECT_URI
         sync: false
 
       - key: YOUPI_ALLOW_DEV_TOOLS

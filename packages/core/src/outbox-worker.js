@@ -70,6 +70,7 @@ export class DurableOutboxWorker {
     this._usedDefaultHttpDeliver = !options.httpDeliver;
     this._timer = null;
     this._running = false;
+    this._activeRunPromise = null;
     this.metrics = {
       runsTotal: 0,
       reclaimedLeasesTotal: 0,
@@ -424,14 +425,17 @@ export class DurableOutboxWorker {
     const tick = async () => {
       if (this._running) return;
       this._running = true;
+      const runPromise = this.runOnce();
+      this._activeRunPromise = runPromise;
       try {
-        await this.runOnce();
+        await runPromise;
       } catch (err) {
         this.metrics.workerTickErrorsTotal += 1;
         this.metrics.lastTickErrorAt = new Date().toISOString();
         const safeMsg = String(err?.message || err).replace(/postgres(ql)?:\/\/[^@\s]+@/gi, 'postgres://[REDACTED]@');
         console.error('[youpi-pg/outbox-worker] Tick error:', safeMsg);
       } finally {
+        this._activeRunPromise = null;
         this._running = false;
       }
     };
@@ -446,6 +450,22 @@ export class DurableOutboxWorker {
       clearInterval(this._timer);
       this._timer = null;
     }
+  }
+
+  async stopAndDrain({ timeoutMs = 8000 } = {}) {
+    this.stopLoop();
+    const pending = this._activeRunPromise;
+    if (!pending) return;
+    const boundedMs = Math.max(50, Number(timeoutMs || 8000));
+    let timer;
+    await Promise.race([
+      pending.catch(() => {}),
+      new Promise((resolve) => {
+        timer = setTimeout(resolve, boundedMs);
+        if (typeof timer.unref === 'function') timer.unref();
+      })
+    ]);
+    if (timer) clearTimeout(timer);
   }
 }
 

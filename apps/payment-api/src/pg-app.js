@@ -146,7 +146,11 @@ export function createPgPaymentApp(options = {}) {
     statementService,
     outboxWorker,
     async destroy() {
-      outboxWorker.stopLoop();
+      if (typeof outboxWorker.stopAndDrain === 'function') {
+        await outboxWorker.stopAndDrain({ timeoutMs: 8000 });
+      } else {
+        outboxWorker.stopLoop();
+      }
       if (!options.pgDb) {
         await pgDb.close();
       }

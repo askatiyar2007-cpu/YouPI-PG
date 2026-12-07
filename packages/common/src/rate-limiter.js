@@ -67,6 +67,11 @@ export class InMemoryRateLimitStore {
  * Uses a single atomic Lua script (`INCR` + `PEXPIRE`) over HTTP POST so multiple
  * serverless functions or container replicas share strict distributed quotas without Redis NPM dependencies.
  */
+export function normalizeRedisKeyPrefix(rawPrefix, fallback = 'youpi:rl:') {
+  const candidate = String(rawPrefix || fallback).trim() || fallback;
+  return candidate.endsWith(':') ? candidate : `${candidate}:`;
+}
+
 export class RedisRestRateLimitStore {
   /**
    * @param {{
@@ -85,7 +90,14 @@ export class RedisRestRateLimitStore {
     this.backendName = 'redis_rest_shared';
     this.restUrl = String(options.restUrl).replace(/\/+$/, '');
     this.restToken = String(options.restToken);
-    this.keyPrefix = String(options.keyPrefix || 'youpi:rl:');
+    const defaultPrefix =
+      String(process.env.NODE_ENV || '').trim().toLowerCase() === 'production'
+        ? 'youpi:prod:rl:'
+        : 'youpi:rl:';
+    this.keyPrefix = normalizeRedisKeyPrefix(
+      options.keyPrefix ?? process.env.RATE_LIMIT_KEY_PREFIX ?? process.env.YOUPI_REDIS_KEY_PREFIX ?? defaultPrefix,
+      defaultPrefix
+    );
     this.timeoutMs = Math.max(100, Number(options.timeoutMs ?? process.env.RATE_LIMIT_TIMEOUT_MS ?? 1500));
     this.fetchImpl = options.fetchImpl || globalThis.fetch;
   }
@@ -439,18 +451,32 @@ export function createRateLimiterFromEnv(options = {}) {
     process.env.UPSTASH_REDIS_REST_TOKEN ||
     '';
 
+  const isProd = String(process.env.NODE_ENV || '').trim().toLowerCase() === 'production';
+  const rawEnvPrefix = process.env.RATE_LIMIT_KEY_PREFIX ?? process.env.YOUPI_REDIS_KEY_PREFIX;
+  const resolvedKeyPrefix = normalizeRedisKeyPrefix(
+    options.keyPrefix ?? rawEnvPrefix ?? (isProd ? 'youpi:prod:rl:' : 'youpi:rl:'),
+    isProd ? 'youpi:prod:rl:' : 'youpi:rl:'
+  );
+
+  if (isProd && !options.keyPrefix && /(?:^|:)(test|dev|staging|local)(?::|$)/i.test(resolvedKeyPrefix)) {
+    const err = new Error(
+      `Production Redis key prefix must be isolated from test/dev/staging namespaces (got "${resolvedKeyPrefix}")`
+    );
+    err.code = 'INVALID_RATE_LIMIT_KEY_PREFIX';
+    throw err;
+  }
+
   let store = options.rateLimitStore || null;
   if (!store && restUrl && restToken) {
     store = new RedisRestRateLimitStore({
       restUrl,
       restToken,
+      keyPrefix: resolvedKeyPrefix,
       fetchImpl: options.fetchImpl
     });
   } else if (!store) {
     store = new InMemoryRateLimitStore(options);
   }
-
-  const isProd = String(process.env.NODE_ENV || '').trim().toLowerCase() === 'production';
   const allowSingleInstanceInProd =
     Boolean(options.allowInMemoryInProduction) ||
     String(process.env.YOUPI_ALLOW_SINGLE_INSTANCE_RATE_LIMIT || '').toLowerCase() === 'true';

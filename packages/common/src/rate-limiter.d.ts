@@ -56,6 +56,7 @@ export class InMemoryRateLimitStore implements RateLimitStore {
 export class RedisRestRateLimitStore implements RateLimitStore {
   isDistributed: boolean;
   backendName: string;
+  readonly keyPrefix: string;
   constructor(options: {
     restUrl: string;
     restToken: string;

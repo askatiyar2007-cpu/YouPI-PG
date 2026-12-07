@@ -10,6 +10,7 @@ import assert from 'node:assert/strict';
 import {
   getEncryptionMasterKey,
   verifyWebhookSignatureV2,
+  createRateLimiterFromEnv,
   PaymentStatus
 } from '@youpi/common';
 import {
@@ -23,7 +24,8 @@ import { InMemoryPostgresPool } from '../../../../packages/db/src/__tests__/pg-m
 import {
   AndroidObserverService,
   ConcurrentPaymentService,
-  DurableOutboxWorker
+  DurableOutboxWorker,
+  calendarDateInIndia
 } from '@youpi/core';
 import { createPgPaymentApp } from '../pg-app.js';
 
@@ -616,9 +618,10 @@ describe('Phase 3.5 V2 — Vercel Serverless Entrypoint, Pool, Crons, RawBody HM
       assert.equal(obsRow?.utr_normalized, '934567890123');
 
       // Authoritative Bank Statement CSV import settles rent fee + VERCEL=1 inline drain delivers webhook
+      const todayIst = calendarDateInIndia(new Date());
       const csvText = [
         'Date,Narration,UTR,Credit,Debit',
-        `2026-12-07,UPI/${trRef}/934567890123/Rent,934567890123,8500.00,0.00`
+        `${todayIst},UPI/${trRef}/934567890123/Rent,934567890123,8500.00,0.00`
       ].join('\n');
 
       const csvRes1 = await (
@@ -655,6 +658,101 @@ describe('Phase 3.5 V2 — Vercel Serverless Entrypoint, Pool, Crons, RawBody HM
     } finally {
       if (prevVercel === undefined) delete process.env.VERCEL;
       else process.env.VERCEL = prevVercel;
+      await instance.close();
+    }
+  });
+
+  test('7. Redis key-prefix namespace isolation protects production keys from test-key collision', () => {
+    const prevNodeEnv = process.env.NODE_ENV;
+    const prevPrefix = process.env.RATE_LIMIT_KEY_PREFIX;
+    const prevRedisUrl = process.env.RATE_LIMIT_REDIS_REST_URL;
+    const prevRedisTok = process.env.RATE_LIMIT_REDIS_REST_TOKEN;
+
+    try {
+      process.env.RATE_LIMIT_REDIS_REST_URL = 'https://mock-upstash.example.com';
+      process.env.RATE_LIMIT_REDIS_REST_TOKEN = 'mock_upstash_tok_1234567890';
+      delete process.env.RATE_LIMIT_KEY_PREFIX;
+
+      process.env.NODE_ENV = 'production';
+      const prodDefault = createRateLimiterFromEnv();
+      assert.equal(prodDefault.store.keyPrefix, 'youpi:prod:rl:');
+
+      process.env.RATE_LIMIT_KEY_PREFIX = 'youpi:prod:v2';
+      const prodNormalized = createRateLimiterFromEnv();
+      assert.equal(prodNormalized.store.keyPrefix, 'youpi:prod:v2:');
+
+      process.env.RATE_LIMIT_KEY_PREFIX = 'youpi:test:rl:';
+      assert.throws(
+        () => createRateLimiterFromEnv(),
+        (err) => err && err.code === 'INVALID_RATE_LIMIT_KEY_PREFIX'
+      );
+
+      process.env.NODE_ENV = 'test';
+      const nonProd = createRateLimiterFromEnv();
+      assert.equal(nonProd.store.keyPrefix, 'youpi:test:rl:');
+    } finally {
+      if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = prevNodeEnv;
+      if (prevPrefix === undefined) delete process.env.RATE_LIMIT_KEY_PREFIX;
+      else process.env.RATE_LIMIT_KEY_PREFIX = prevPrefix;
+      if (prevRedisUrl === undefined) delete process.env.RATE_LIMIT_REDIS_REST_URL;
+      else process.env.RATE_LIMIT_REDIS_REST_URL = prevRedisUrl;
+      if (prevRedisTok === undefined) delete process.env.RATE_LIMIT_REDIS_REST_TOKEN;
+      else process.env.RATE_LIMIT_REDIS_REST_TOKEN = prevRedisTok;
+    }
+  });
+
+  test('8. Render production hardening: render.yaml avoids free tier, health/metrics endpoints work, and worker stopAndDrain waits for active tick', async () => {
+    const renderYaml = fs.readFileSync(path.join(REPO_ROOT, 'render.yaml'), 'utf8');
+    assert.match(renderYaml, /plan:\s*starter/);
+    assert.doesNotMatch(renderYaml, /plan:\s*free/);
+    assert.ok(renderYaml.includes('RATE_LIMIT_KEY_PREFIX'));
+    assert.ok(renderYaml.includes('youpi:prod:rl:'));
+
+    applyTestEnv();
+    const memPool = new InMemoryPostgresPool();
+    const pgDb = new PgDatabase({ pool: memPool });
+    const instance = await startHttpApp({
+      pgDb,
+      enforceProductionSecrets: false,
+      startWorkerLoop: false,
+      serverOptions: { disableRateLimit: true }
+    });
+
+    try {
+      const liveRes = await fetch(`${instance.baseUrl}/api/v2/health/live`);
+      assert.equal(liveRes.status, 200);
+      assert.equal((await liveRes.json()).status, 'alive');
+
+      const readyRes = await fetch(`${instance.baseUrl}/api/v2/health/ready`);
+      assert.equal(readyRes.status, 200);
+      assert.equal((await readyRes.json()).status, 'ready');
+
+      assert.equal((await fetch(`${instance.baseUrl}/api/v2/ops/metrics`)).status, 401);
+      const metricsRes = await fetch(`${instance.baseUrl}/api/v2/ops/metrics`, {
+        headers: { Authorization: `Bearer ${TEST_ADMIN_TOKEN}` }
+      });
+      assert.equal(metricsRes.status, 200);
+      const metricsJson = await metricsRes.json();
+      assert.equal(metricsJson.status, 'ok');
+      assert.ok(metricsJson.outbox?.workerId);
+
+      // Verify stopAndDrain waits cleanly for an in-flight worker tick
+      let tickCompleted = false;
+      const drainingWorker = new DurableOutboxWorker(pgDb, {
+        workerId: 'drain-test-worker',
+        pollIntervalMs: 10
+      });
+      drainingWorker.runOnce = async () => {
+        await new Promise((r) => setTimeout(r, 60));
+        tickCompleted = true;
+        return { claimed: 0 };
+      };
+      drainingWorker.startLoop();
+      await new Promise((r) => setTimeout(r, 25));
+      await drainingWorker.stopAndDrain({ timeoutMs: 2000 });
+      assert.equal(tickCompleted, true, 'stopAndDrain must await active tick before closing DB pool');
+    } finally {
       await instance.close();
     }
   });
