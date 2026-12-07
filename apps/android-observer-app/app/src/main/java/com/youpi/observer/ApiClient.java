@@ -14,6 +14,7 @@ import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 
@@ -60,6 +61,10 @@ public class ApiClient {
 
     public boolean pair(String baseUrl, String enrollmentToken, String deviceName, String merchantId, String version, long expiresAt) {
         String cleanUrl = baseUrl.replaceAll("/+$", "");
+        boolean isV2Token = "v2".equalsIgnoreCase(version) || (enrollmentToken != null && enrollmentToken.startsWith("ypair_"));
+        if (isV2Token) {
+            return pairV2(cleanUrl, enrollmentToken, deviceName);
+        }
         String endpoint = cleanUrl + "/api/v1/pollers/android/pair";
 
         try {
@@ -84,6 +89,7 @@ public class ApiClient {
                     .putString("device_id", deviceId)
                     .putString("signing_key", signingKey)
                     .putString("merchant_id", merchantId)
+                    .putString("api_version", "v1")
                     .apply();
 
                 Log.i(TAG, "Device paired successfully: " + deviceId);
@@ -95,12 +101,50 @@ public class ApiClient {
         return false;
     }
 
+    public boolean pairV2(String cleanUrl, String pairToken, String deviceName) {
+        String endpoint = cleanUrl + "/api/v2/observers/android/pair";
+        try {
+            JSONObject body = new JSONObject();
+            body.put("pairToken", pairToken);
+            body.put("deviceName", deviceName != null && !deviceName.isEmpty() ? deviceName : Build.MODEL);
+            body.put("deviceModel", Build.MANUFACTURER + " " + Build.MODEL);
+            body.put("captureMode", BuildConfig.ENABLE_SMS_RECEIVER ? "SIDELOAD_SMS" : "NOTIFICATION_LISTENER");
+            body.put("appFlavor", BuildConfig.APP_FLAVOR);
+
+            String response = postJson(endpoint, body.toString(), null, null, null);
+            if (response == null) return false;
+
+            JSONObject json = new JSONObject(response);
+            JSONObject deviceObj = json.optJSONObject("device");
+            String deviceSecret = json.optString("deviceSecret", "");
+            if (deviceObj != null && !deviceSecret.isEmpty()) {
+                String deviceId = deviceObj.getString("id");
+                String merchantId = deviceObj.optString("merchantId", "");
+                prefs.edit()
+                    .putString("base_url", cleanUrl)
+                    .putString("device_id", deviceId)
+                    .putString("signing_key", deviceSecret)
+                    .putString("merchant_id", merchantId)
+                    .putString("api_version", "v2")
+                    .apply();
+                Log.i(TAG, "V2 Device paired successfully: " + deviceId);
+                return true;
+            }
+        } catch (Exception e) {
+            Log.e(TAG, "V2 Pairing error: " + e.getMessage(), e);
+        }
+        return false;
+    }
+
     public boolean sendSms(String sender, String body, long timestamp) {
         return sendSms(sender, body, timestamp, null);
     }
 
     public boolean sendSms(String sender, String body, long timestamp, String clientMessageId) {
         if (!isPaired()) return false;
+        if ("v2".equals(prefs.getString("api_version", "v1"))) {
+            return sendV2Event("SMS", sender, null, body, null, timestamp, clientMessageId);
+        }
 
         String deviceId = prefs.getString("device_id", null);
         String signingKey = prefs.getString("signing_key", null);
@@ -133,6 +177,9 @@ public class ApiClient {
 
     public boolean sendHeartbeat() {
         if (!isPaired()) return false;
+        if ("v2".equals(prefs.getString("api_version", "v1"))) {
+            return sendV2SignedPost("/api/v2/observers/android/heartbeat", "{}");
+        }
 
         String deviceId = prefs.getString("device_id", null);
         String baseUrl = getBaseUrl();
@@ -155,6 +202,9 @@ public class ApiClient {
 
     public boolean sendObservation(long amountPaise, double amount, String bankRef, String senderVpa, String title, String text, String packageName) {
         if (!isPaired()) return false;
+        if ("v2".equals(prefs.getString("api_version", "v1"))) {
+            return sendV2Event("NOTIFICATION", packageName, title, text, bankRef, System.currentTimeMillis(), null);
+        }
 
         String deviceId = prefs.getString("device_id", null);
         String signingKey = prefs.getString("signing_key", null);
@@ -196,7 +246,71 @@ public class ApiClient {
     }
 
     public void unpair() {
-        prefs.edit().remove("device_id").remove("signing_key").apply();
+        prefs.edit().remove("device_id").remove("signing_key").remove("api_version").apply();
+    }
+
+    private boolean sendV2Event(String signalKind, String sourceName, String title, String text, String utr, long observedAtMs, String clientMessageId) {
+        try {
+            JSONObject json = new JSONObject();
+            json.put("signalKind", signalKind);
+            if ("NOTIFICATION".equals(signalKind)) {
+                json.put("packageName", sourceName != null ? sourceName : "");
+                if (title != null) json.put("title", title);
+                json.put("text", text != null ? text : "");
+            } else {
+                json.put("sender", sourceName != null ? sourceName : "UNKNOWN");
+                json.put("text", text != null ? text : "");
+            }
+            if (utr != null && !utr.isEmpty()) json.put("utr", utr);
+            json.put("observedAt", observedAtMs > 0 ? observedAtMs : System.currentTimeMillis());
+            if (clientMessageId != null && !clientMessageId.isEmpty()) json.put("clientMessageId", clientMessageId);
+            return sendV2SignedPost("/api/v2/observers/android/events", json.toString());
+        } catch (Exception e) {
+            Log.e(TAG, "sendV2Event error: " + e.getMessage());
+            return false;
+        }
+    }
+
+    private boolean sendV2SignedPost(String path, String jsonBody) {
+        String deviceId = prefs.getString("device_id", null);
+        String signingKey = prefs.getString("signing_key", null);
+        if (deviceId == null || signingKey == null) return false;
+        try {
+            String tsStr = String.valueOf(System.currentTimeMillis());
+            String bodyHash = sha256Hex(jsonBody != null ? jsonBody : "");
+            String canonical = tsStr + ".POST." + path + "." + bodyHash;
+            String sig = calculateHmacSha256(canonical, signingKey);
+            HttpURLConnection conn = (HttpURLConnection) new URL(getBaseUrl() + path).openConnection();
+            conn.setRequestMethod("POST");
+            conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+            conn.setRequestProperty("Accept", "application/json");
+            conn.setRequestProperty("X-Device-Id", deviceId);
+            conn.setRequestProperty("X-Device-Timestamp", tsStr);
+            conn.setRequestProperty("X-Device-Signature", sig);
+            conn.setConnectTimeout(10000);
+            conn.setReadTimeout(10000);
+            conn.setDoOutput(true);
+            byte[] input = (jsonBody != null ? jsonBody : "").getBytes(StandardCharsets.UTF_8);
+            try (OutputStream os = conn.getOutputStream()) {
+                os.write(input, 0, input.length);
+            }
+            int code = conn.getResponseCode();
+            conn.disconnect();
+            return code >= 200 && code < 300;
+        } catch (Exception e) {
+            Log.e(TAG, "V2 post " + path + " failed: " + e.getMessage());
+            return false;
+        }
+    }
+
+    private String sha256Hex(String input) throws Exception {
+        MessageDigest digest = MessageDigest.getInstance("SHA-256");
+        byte[] hash = digest.digest((input != null ? input : "").getBytes(StandardCharsets.UTF_8));
+        StringBuilder sb = new StringBuilder();
+        for (byte b : hash) {
+            sb.append(String.format("%02x", b));
+        }
+        return sb.toString();
     }
 
     private String postJson(String urlString, String jsonBody, String deviceId, String timestamp, String signature) {

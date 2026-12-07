@@ -15,6 +15,25 @@ android {
         versionName = "1.0.0"
     }
 
+    buildFeatures {
+        buildConfig = true
+    }
+
+    flavorDimensions += "capture"
+    productFlavors {
+        create("playSafe") {
+            dimension = "capture"
+            buildConfigField("boolean", "ENABLE_SMS_RECEIVER", "false")
+            buildConfigField("String", "APP_FLAVOR", "\"play-safe\"")
+        }
+        create("sideload") {
+            dimension = "capture"
+            applicationIdSuffix = ".sideload"
+            buildConfigField("boolean", "ENABLE_SMS_RECEIVER", "true")
+            buildConfigField("String", "APP_FLAVOR", "\"sideload-sms\"")
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = true

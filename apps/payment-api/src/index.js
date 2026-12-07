@@ -50,6 +50,9 @@ import { registerCustomerRoutes } from './routes/customer.routes.js';
 import { registerDeviceRoutes } from './routes/device.routes.js';
 import { getWhatsAppBerryService, WhatsAppBerryService } from './services/whatsapp-berry.service.js';
 import { ObserverPollerService } from './services/observer-poller.service.js';
+import { createPgPaymentApp, startPgServer } from './pg-app.js';
+
+export { createPgPaymentApp, startPgServer };
 
 export function createPaymentApp(customDb = null, options = {}) {
   const db = customDb || getDatabase();
@@ -470,6 +473,20 @@ export function createPaymentApp(customDb = null, options = {}) {
 }
 
 export function startServer(port = null, customDb = null) {
+  const isProdApiFlag = process.argv.includes('--prod-api');
+  if (isProdApiFlag) {
+    if (String(process.env.NODE_ENV || '').toLowerCase() !== 'production') {
+      process.env.NODE_ENV = 'production';
+    }
+    process.env.YOUPI_REQUIRE_POSTGRES = 'true';
+  }
+  const isProduction = String(process.env.NODE_ENV || '').toLowerCase() === 'production';
+  const requirePostgres = isProdApiFlag || process.env.YOUPI_REQUIRE_POSTGRES === 'true';
+  const hasPostgresDsn = Boolean(process.env.DATABASE_URL || process.env.POSTGRES_URL);
+  if (!customDb && (isProduction || requirePostgres || hasPostgresDsn)) {
+    return startPgServer(port);
+  }
+
   const finalPort = port ?? Number(
   process.env.PORT || process.env.PAYMENT_API_PORT || 6100
   );

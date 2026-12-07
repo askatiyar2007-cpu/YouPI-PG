@@ -139,7 +139,9 @@ test('explicit shell configuration retains priority over .env and dev defaults',
       DEFAULT_MERCHANT_NAME: 'Shell Fixture Merchant',
       PAYMENT_API_PORT: '17100',
       NODE_ENV: 'production',
-      YOUPI_MODE: 'production'
+      YOUPI_MODE: 'production',
+      ENCRYPTION_MASTER_KEY: 'a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90',
+      COIN_STORE_WEBHOOK_SECRET: 'shell_test_webhook_secret_0123456789abcdef0123456789abcdef'
     }
   });
   assert.deepEqual(parent, {

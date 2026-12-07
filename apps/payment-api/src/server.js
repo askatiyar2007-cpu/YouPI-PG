@@ -1,5 +1,6 @@
 import http from 'node:http';
 import { URL } from 'node:url';
+import { createRateLimiterFromEnv } from '@youpi/common';
 
 /** Security headers applied to every response emitted by the gateway. */
 const BASE_SECURITY_HEADERS = Object.freeze({
@@ -14,35 +15,21 @@ function configuredOrigins() {
   }).filter(Boolean));
 }
 
-const requestWindows = new Map();
-function isRateLimited(req, pathname) {
-  if (req.method !== 'POST') return false;
-  const now = Date.now();
-  const ip = req.socket?.remoteAddress || 'unknown';
-  const windowMs = 60_000;
-  const limit = pathname === '/api/v1/payments' ? 20
-    : (/\/manual-utr$/.test(pathname) ? 8 : 120);
-  const key = `${ip}:${pathname}`;
-  let bucket = requestWindows.get(key);
-  if (!bucket || now - bucket.startedAt >= windowMs) {
-    bucket = { startedAt: now, count: 0 };
-    requestWindows.set(key, bucket);
-  }
-  bucket.count++;
-  if (requestWindows.size > 10_000) {
-    for (const [entry, value] of requestWindows) if (now - value.startedAt >= windowMs) requestWindows.delete(entry);
-  }
-  return bucket.count > limit;
-}
-
 /**
  * Lightweight, high-performance HTTP router and server with native SSE and CORS.
  */
 export class HttpServer {
-  constructor() {
+  constructor(options = {}) {
     this.routes = [];
     this.guards = [];
     this.sseClients = new Map(); // sessionId -> Set of res objects
+    this.options = options;
+    this.rateLimiter = options.disableRateLimit
+      ? null
+      : createRateLimiterFromEnv({
+          ...options,
+          rateLimiter: options.rateLimiter
+        });
   }
 
   /**
@@ -81,6 +68,14 @@ export class HttpServer {
 
   post(pattern, handler) {
     this.register('POST', pattern, handler);
+  }
+
+  put(pattern, handler) {
+    this.register('PUT', pattern, handler);
+  }
+
+  patch(pattern, handler) {
+    this.register('PATCH', pattern, handler);
   }
 
   delete(pattern, handler) {
@@ -161,8 +156,8 @@ export class HttpServer {
     res.writeHead(statusCode, {
       'Content-Type': 'application/json',
       ...(res.corsOrigin ? { 'Access-Control-Allow-Origin': res.corsOrigin, 'Vary': 'Origin' } : {}),
-      'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
-      'Access-Control-Allow-Headers': 'Content-Type, Authorization, Idempotency-Key, X-Device-Id, X-Device-Token, X-Device-Signature, X-Device-Payload, X-Customer-Token, X-Timestamp, X-Signature',
+      'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
+      'Access-Control-Allow-Headers': 'Content-Type, Authorization, Idempotency-Key, X-Merchant-Id, X-Merchant-Key, X-Client-Channel, X-Status-Token, X-Student-Id, X-Device-Id, X-Device-Token, X-Device-Signature, X-Device-Payload, X-Customer-Token, X-Timestamp, X-Signature, X-YouPI-Signature, X-YouPI-Timestamp, X-YouPI-Merchant-Id, X-YouPI-Delivery',
       ...BASE_SECURITY_HEADERS
     });
     res.end(jsonStr);
@@ -172,6 +167,9 @@ export class HttpServer {
    * Parses JSON body from request.
    */
   static async parseBody(req) {
+    if (req.parsedBody !== undefined) {
+      return req.parsedBody;
+    }
     return new Promise((resolve, reject) => {
       let body = '';
       let tooLarge = false;
@@ -186,12 +184,15 @@ export class HttpServer {
       });
       req.on('end', () => {
         if (tooLarge) return;
+        req.rawBody = body;
         if (!body.trim()) {
-          resolve({});
+          req.parsedBody = {};
+          resolve(req.parsedBody);
           return;
         }
         try {
-          resolve(JSON.parse(body));
+          req.parsedBody = JSON.parse(body);
+          resolve(req.parsedBody);
         } catch {
           reject(new Error('Malformed JSON body'));
         }
@@ -221,8 +222,8 @@ export class HttpServer {
         res.writeHead(204, {
           'Access-Control-Allow-Origin': res.corsOrigin,
           'Vary': 'Origin',
-          'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
-          'Access-Control-Allow-Headers': 'Content-Type, Authorization, Idempotency-Key, X-Device-Id, X-Device-Token, X-Device-Signature, X-Device-Payload, X-Customer-Token, X-Timestamp, X-Signature',
+          'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
+          'Access-Control-Allow-Headers': 'Content-Type, Authorization, Idempotency-Key, X-Merchant-Id, X-Merchant-Key, X-Client-Channel, X-Status-Token, X-Student-Id, X-Device-Id, X-Device-Token, X-Device-Signature, X-Device-Payload, X-Customer-Token, X-Timestamp, X-Signature, X-YouPI-Signature, X-YouPI-Timestamp, X-YouPI-Merchant-Id, X-YouPI-Delivery',
           ...BASE_SECURITY_HEADERS
         });
         res.end();
@@ -240,10 +241,26 @@ export class HttpServer {
       const pathname = parsedUrl.pathname;
       const method = req.method.toUpperCase();
 
-      if (isRateLimited(req, pathname)) {
-        res.setHeader('Retry-After', '60');
-        HttpServer.json(res, 429, { error: 'Too many requests. Please retry shortly.' });
-        return;
+      if (this.rateLimiter && !this.options.disableRateLimit) {
+        const rl = await this.rateLimiter.checkRequest(req, pathname);
+        if (!rl.allowed) {
+          res.setHeader('Retry-After', String(rl.retryAfterSeconds || 60));
+          if (rl.providerUnavailable) {
+            HttpServer.json(res, rl.statusCode || 503, {
+              error: 'Rate-limit coordination backend temporarily unavailable. Please retry shortly.',
+              code: rl.code || 'RATE_LIMIT_BACKEND_UNAVAILABLE',
+              retryAfterSeconds: rl.retryAfterSeconds || 5
+            });
+            return;
+          }
+          HttpServer.json(res, 429, {
+            error: 'Too many requests. Please retry shortly.',
+            code: 'TOO_MANY_REQUESTS',
+            group: rl.group,
+            retryAfterSeconds: rl.retryAfterSeconds || 60
+          });
+          return;
+        }
       }
 
       try {

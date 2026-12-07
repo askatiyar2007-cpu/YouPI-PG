@@ -186,17 +186,47 @@ export class CheckoutServer {
     this.template = fs.readFileSync(this.htmlTemplatePath, 'utf8');
   }
 
-  async fetchPaymentState(paymentId) {
-    try {
-      const stateUrl = new URL(`/api/v1/checkout/${encodeURIComponent(paymentId)}/state`, this.apiBaseUrl);
-      const res = await fetch(stateUrl, {
-        headers: { 'X-Internal-Render': 'true', 'X-Internal-Token': getInternalServiceToken() }
-      });
-      if (!res.ok) return null;
-      return await res.json();
-    } catch {
-      return null;
+  async fetchPaymentState(paymentId, req = null) {
+    const cleanId = String(paymentId || '');
+    const isV2 = cleanId.startsWith('ord_');
+    const paths = isV2
+      ? [`/api/v2/checkout/${encodeURIComponent(cleanId)}/state`, `/api/v1/checkout/${encodeURIComponent(cleanId)}/state`]
+      : cleanId.startsWith('pay_')
+        ? [`/api/v1/checkout/${encodeURIComponent(cleanId)}/state`]
+        : [`/api/v1/checkout/${encodeURIComponent(cleanId)}/state`, `/api/v2/checkout/${encodeURIComponent(cleanId)}/state`];
+
+    const headers = {
+      'X-Internal-Render': 'true',
+      'X-Internal-Token': getInternalServiceToken()
+    };
+    if (req?.headers?.cookie) headers['cookie'] = req.headers.cookie;
+    if (req?.headers?.['x-status-token']) headers['x-status-token'] = req.headers['x-status-token'];
+
+    for (const apiPath of paths) {
+      try {
+        const stateUrl = new URL(apiPath, this.apiBaseUrl);
+        const res = await fetch(stateUrl, { headers });
+        if (res.ok) {
+          const data = await res.json();
+          const setCookies =
+            typeof res.headers?.getSetCookie === 'function'
+              ? res.headers.getSetCookie()
+              : res.headers?.get?.('set-cookie')
+                ? [res.headers.get('set-cookie')]
+                : [];
+          if (data && typeof data === 'object' && setCookies.length > 0) {
+            Object.defineProperty(data, '_setCookies', { value: setCookies, enumerable: false });
+          }
+          return data;
+        }
+        if (res.status !== 404) {
+          return null;
+        }
+      } catch {
+        return null;
+      }
     }
+    return null;
   }
 
   loadTemplateWithPartials() {
@@ -223,8 +253,8 @@ export class CheckoutServer {
 
     const appName = state?.branding?.appName || (process.env.DEFAULT_APP_NAME || '').trim() || 'YouPI PG';
     const primaryColor = state?.branding?.primaryColor || (process.env.DEFAULT_PRIMARY_COLOR || '').trim() || '#0b63e5';
-    const merchantName = state?.merchantName || 'Merchant Checkout';
-    const orderId = state?.orderId || '';
+    const merchantName = state?.merchantName || state?.payeeName || 'Merchant Checkout';
+    const orderId = state?.orderId || state?.merchantOrderId || '';
     const logoUrl = state?.branding?.logoUrl || (process.env.DEFAULT_LOGO_URL || '').trim() || '';
     const sidebarNotice = state?.branding?.sidebarNotice || 'Fast & Secure 256-Bit Encrypted Payments';
     const counterInstructions = state?.branding?.counterInstructions || 'Please visit the billing counter and present this screen to the cashier.';
@@ -512,7 +542,20 @@ export class CheckoutServer {
       const qrMatch = pathname.match(/^\/checkout\/([^/]+)\/qr\.svg$/);
       if (qrMatch) {
         const paymentId = qrMatch[1];
-        const state = await this.fetchPaymentState(paymentId);
+        const state = await this.fetchPaymentState(paymentId, req);
+        const isV2 = String(paymentId).startsWith('ord_') || state?.gatewayApiVersion === 'v2';
+        if (isV2 && (!state || !state.upiUri)) {
+          res.writeHead(state ? 409 : 404, {
+            'Content-Type': 'application/json',
+            'Cache-Control': 'no-store, no-cache, must-revalidate',
+            ...BASE_SECURITY_HEADERS
+          });
+          res.end(JSON.stringify({
+            error: state ? 'UPI QR is no longer active for this order status' : 'Payment order not found',
+            code: state ? 'QR_NOT_PAYABLE' : 'ORDER_NOT_FOUND'
+          }));
+          return;
+        }
         const upiUri = state?.upiUri || `upi://pay?pa=${encodeURIComponent(state?.payeeVpa || 'merchant@upi')}&pn=${encodeURIComponent(state?.merchantName || 'Store')}&am=${encodeURIComponent(state?.amount || '100.00')}&tn=${encodeURIComponent(paymentId)}`;
 
         const svg = generateQrSvg(upiUri, 220);
@@ -532,9 +575,21 @@ export class CheckoutServer {
       const checkoutMatch = pathname.match(/^\/checkout\/([^/]+)$/);
       if (checkoutMatch) {
         const paymentId = checkoutMatch[1];
-        const state = await this.fetchPaymentState(paymentId);
+        const state = await this.fetchPaymentState(paymentId, req);
+        if (String(paymentId).startsWith('ord_') && !state) {
+          res.writeHead(404, {
+            'Content-Type': 'text/plain; charset=utf-8',
+            'Cache-Control': 'no-store',
+            ...checkoutFrameHeaders()
+          });
+          res.end('Checkout Order Not Found');
+          return;
+        }
 
         const rendered = this.renderHtml(paymentId, state);
+        if (Array.isArray(state?._setCookies) && state._setCookies.length > 0) {
+          res.setHeader('Set-Cookie', state._setCookies);
+        }
         res.writeHead(200, {
           'Content-Type': 'text/html; charset=utf-8',
           'Cache-Control': 'no-store, no-cache, must-revalidate, proxy-revalidate, max-age=0',

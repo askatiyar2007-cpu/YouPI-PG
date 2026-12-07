@@ -103,3 +103,38 @@ export function buildStandUpiUri(options: BuildStandUpiUriOptions): string {
 
   return `upi://pay?${params.toString()}`;
 }
+
+export interface BuildConcurrentUpiUriOptions {
+  payeeVpa: string;
+  payeeName: string;
+  amountPaise: bigint;
+  transactionRef: string;
+  transactionNote?: string;
+  currency?: string;
+}
+
+/**
+ * Builds a concurrent NPCI-compliant upi://pay URI carrying a unique per-attempt
+ * transaction reference (`tr`) alongside `tn`, `am`, and `cu` so identical-amount
+ * simultaneous payments remain disambiguable.
+ */
+export function buildConcurrentUpiUri(options: BuildConcurrentUpiUriOptions): string {
+  if (!isValidVpa(options.payeeVpa)) {
+    throw new Error(`Invalid payee VPA: ${options.payeeVpa}`);
+  }
+  const tr = (options.transactionRef || '').trim();
+  if (!tr) {
+    throw new Error('transactionRef (tr) is required for concurrent UPI URIs');
+  }
+
+  const amountStr = toRupeesString(options.amountPaise);
+  const params = new URLSearchParams();
+  params.set('pa', options.payeeVpa.trim());
+  params.set('pn', options.payeeName.trim());
+  params.set('am', amountStr);
+  params.set('cu', (options.currency || 'INR').toUpperCase());
+  params.set('tr', tr);
+  params.set('tn', (options.transactionNote || tr).trim());
+
+  return `upi://pay?${params.toString()}`;
+}

@@ -181,3 +181,22 @@ export class BankSmsParser {
     };
   }
 }
+
+/**
+ * Separates our merchant transaction tracking ref (`YPI...`) from numeric/bank UTRs
+ * inside bank alert emails, UPI app notifications, and SMS messages.
+ * @param {string} text
+ * @param {string | null | undefined} fallbackBankRef
+ * @returns {{ upiTrRef: string | null, utr: string | null }}
+ */
+export function extractBankUtrAndTrRef(text, fallbackBankRef = null) {
+  const s = String(text || '');
+  const trMatch = s.match(/\b(YPI[A-Z0-9]{6,35})\b/i);
+  const upiTrRef = trMatch ? trMatch[1].toUpperCase() : null;
+  let utr = fallbackBankRef && String(fallbackBankRef).trim() ? String(fallbackBankRef).trim().toUpperCase() : null;
+  if (upiTrRef && (!utr || utr === upiTrRef)) {
+    const d12 = s.match(/\b([0-9]{12})\b/);
+    utr = d12 ? d12[1] : null;
+  }
+  return { upiTrRef, utr };
+}

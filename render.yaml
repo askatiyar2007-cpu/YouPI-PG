@@ -1,12 +1,12 @@
 
 services:
   - type: web
-    name: youpi-pg-demo
+    name: youpi-pg-api
     runtime: node
     plan: free
-    buildCommand: npm ci
-    startCommand: node scripts/start-render-demo.js
-    healthCheckPath: /health
+    buildCommand: npm ci && npm run build
+    startCommand: npm run db:migrate && npm run start:prod:api
+    healthCheckPath: /api/v2/health/live
 
     envVars:
       - key: NODE_VERSION
@@ -18,14 +18,56 @@ services:
       - key: YOUPI_BIND_HOST
         value: 0.0.0.0
 
-      - key: USE_SQLITE_FALLBACK
+      - key: YOUPI_TRUST_PROXY
         value: "true"
 
+      - key: DATABASE_URL
+        sync: false
+
+      - key: DIRECT_DATABASE_URL
+        sync: false
+
+      - key: OUTBOX_WORKER_ENABLED
+        value: "true"
+
+      - key: HOSTED_CHECKOUT_ENABLED
+        value: "false"
+
+      - key: YOUPI_ALLOW_PRIVATE_WEBHOOKS
+        value: "false"
+
+      - key: PAYMENT_ACTIVE_WINDOW_MS
+        value: "300000"
+
+      - key: WEBHOOK_MAX_RETRIES
+        value: "8"
+
       - key: ENCRYPTION_MASTER_KEY
-        generateValue: true
+        sync: false
 
       - key: JWT_SECRET
-        generateValue: true
+        sync: false
+
+      - key: STATUS_TOKEN_KEY
+        sync: false
+
+      - key: ADMIN_API_TOKEN
+        sync: false
+
+      - key: OBSERVER_API_TOKEN
+        sync: false
+
+      - key: CRON_SECRET
+        sync: false
+
+      - key: INTERNAL_SERVICE_TOKEN
+        sync: false
+
+      - key: RATE_LIMIT_REDIS_REST_URL
+        sync: false
+
+      - key: RATE_LIMIT_REDIS_REST_TOKEN
+        sync: false
 
       - key: YOUPI_ALLOW_DEV_TOOLS
         value: "false"

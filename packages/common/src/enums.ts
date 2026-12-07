@@ -1,25 +1,86 @@
 /**
- * Internal high-resolution payment session lifecycle states.
+ * Canonical 12-state concurrent payment order lifecycle + legacy compatibility aliases.
  */
 export enum PaymentStatus {
   INITIATED = 'INITIATED',
+  PENDING = 'PENDING',
+  /** @deprecated Legacy single-slot queue state retained for backward compatibility. */
   QUEUED = 'QUEUED',
+  /** @deprecated Legacy single-slot active state retained for backward compatibility. */
   ACTIVE = 'ACTIVE',
   PROCESSING = 'PROCESSING',
+  /** Observer alert matched (notification/SMS/Gmail). Never equates to settled/reconciled. */
+  OBSERVED_SUCCESS = 'OBSERVED_SUCCESS',
+  /** Outcome uncertain after timeout or partial verification; reservation remains held. */
+  PENDING_VERIFICATION = 'PENDING_VERIFICATION',
+  /** Verified via bank statement / explicit authoritative reconciliation. */
+  RECONCILED = 'RECONCILED',
+  /** @deprecated Legacy COD/counter immediate placement state. */
   SUCCESS = 'SUCCESS',
   FAILED = 'FAILED',
   EXPIRED = 'EXPIRED',
-  CANCELLED = 'CANCELLED'
+  CANCELLED = 'CANCELLED',
+  /** Ambiguous collision, mismatch, or late conflicting evidence; reservation held for review. */
+  MANUAL_REVIEW = 'MANUAL_REVIEW',
+  REFUND_PENDING = 'REFUND_PENDING',
+  REFUNDED = 'REFUNDED'
 }
 
 /**
- * Public-facing payment outcomes consumed by external merchants.
+ * Exact 12 canonical payment states mandated for Phase 1 concurrent payment orders.
+ */
+export const CANONICAL_PAYMENT_STATES = [
+  PaymentStatus.INITIATED,
+  PaymentStatus.PENDING,
+  PaymentStatus.PROCESSING,
+  PaymentStatus.OBSERVED_SUCCESS,
+  PaymentStatus.PENDING_VERIFICATION,
+  PaymentStatus.RECONCILED,
+  PaymentStatus.FAILED,
+  PaymentStatus.EXPIRED,
+  PaymentStatus.CANCELLED,
+  PaymentStatus.MANUAL_REVIEW,
+  PaymentStatus.REFUND_PENDING,
+  PaymentStatus.REFUNDED
+] as const;
+
+/**
+ * Public-facing payment outcomes consumed by external merchants and StayKosh clients.
  */
 export enum PublicPaymentOutcome {
+  PENDING = 'PENDING',
+  PROCESSING = 'PROCESSING',
+  OBSERVED_SUCCESS = 'OBSERVED_SUCCESS',
+  PENDING_VERIFICATION = 'PENDING_VERIFICATION',
+  RECONCILED = 'RECONCILED',
+  MANUAL_REVIEW = 'MANUAL_REVIEW',
   SUCCESS = 'SUCCESS',
   FAILED = 'FAILED',
   EXPIRED = 'EXPIRED',
-  CANCELLED = 'CANCELLED'
+  CANCELLED = 'CANCELLED',
+  REFUND_PENDING = 'REFUND_PENDING',
+  REFUNDED = 'REFUNDED'
+}
+
+/**
+ * Supported client channels calling the gateway APIs (client-neutral contract).
+ */
+export enum ClientChannel {
+  WEB = 'WEB',
+  MOBILE = 'MOBILE',
+  API = 'API'
+}
+
+/**
+ * Privileged and automated actor classifications for transition authorization.
+ */
+export enum ActorRole {
+  SYSTEM = 'SYSTEM',
+  CUSTOMER = 'CUSTOMER',
+  MERCHANT = 'MERCHANT',
+  ADMIN = 'ADMIN',
+  OBSERVER = 'OBSERVER',
+  RECONCILER = 'RECONCILER'
 }
 
 /**
@@ -60,7 +121,8 @@ export enum ObservationAttributionStatus {
   UNATTRIBUTED = 'UNATTRIBUTED',
   ATTRIBUTED = 'ATTRIBUTED',
   LATE_UNMATCHED = 'LATE_UNMATCHED',
-  DUPLICATE_IGNORED = 'DUPLICATE_IGNORED'
+  DUPLICATE_IGNORED = 'DUPLICATE_IGNORED',
+  AMBIGUOUS = 'AMBIGUOUS'
 }
 
 /**
@@ -90,3 +152,37 @@ export enum AuditActorType {
   ADMIN = 'ADMIN',
   OBSERVER = 'OBSERVER'
 }
+
+export enum PaymentAccountMode {
+  DIRECT_UPI = 'DIRECT_UPI',
+  CASHFREE_PG = 'CASHFREE_PG'
+}
+
+export enum ReconciliationSourceType {
+  BANK_STATEMENT = 'BANK_STATEMENT',
+  ADMIN_MANUAL = 'ADMIN_MANUAL',
+  PA_WEBHOOK_VERIFIED = 'PA_WEBHOOK_VERIFIED',
+  PA_API_VERIFIED = 'PA_API_VERIFIED',
+  LATE_PAYMENT_ESCALATION = 'LATE_PAYMENT_ESCALATION',
+  REFUND_SETTLEMENT = 'REFUND_SETTLEMENT',
+  AMBIGUOUS_OBSERVATION_HOLD = 'AMBIGUOUS_OBSERVATION_HOLD',
+  RECONCILIATION_CONFLICT = 'RECONCILIATION_CONFLICT'
+}
+
+export const RECONCILIATION_SOURCE_TYPES = [
+  ReconciliationSourceType.BANK_STATEMENT,
+  ReconciliationSourceType.ADMIN_MANUAL,
+  ReconciliationSourceType.PA_WEBHOOK_VERIFIED,
+  ReconciliationSourceType.PA_API_VERIFIED,
+  ReconciliationSourceType.LATE_PAYMENT_ESCALATION,
+  ReconciliationSourceType.REFUND_SETTLEMENT,
+  ReconciliationSourceType.AMBIGUOUS_OBSERVATION_HOLD,
+  ReconciliationSourceType.RECONCILIATION_CONFLICT
+] as const;
+
+export const RECONCILIATION_SETTLEMENT_SOURCE_TYPES = [
+  ReconciliationSourceType.BANK_STATEMENT,
+  ReconciliationSourceType.ADMIN_MANUAL,
+  ReconciliationSourceType.PA_WEBHOOK_VERIFIED,
+  ReconciliationSourceType.PA_API_VERIFIED
+] as const;

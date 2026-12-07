@@ -55,6 +55,17 @@ export class Database {
    * @param {{ dbPath?: string, inMemory?: boolean, autoMigrate?: boolean }} [options={}]
    */
   constructor(options = {}) {
+    const isProduction = String(process.env.NODE_ENV || '').toLowerCase() === 'production';
+    const requirePostgres = process.env.YOUPI_REQUIRE_POSTGRES === 'true';
+    const allowDevSqlite =
+      Boolean(options.allowLegacyInProduction) ||
+      (!requirePostgres && process.env.YOUPI_ALLOW_DEV_LEGACY_SQLITE === 'true');
+    if (!options.inMemory && (isProduction || requirePostgres) && !allowDevSqlite) {
+      throw new Error(
+        'Legacy SQLite Database fallback is disabled in NODE_ENV=production. Use PgDatabase with PostgreSQL DATABASE_URL.'
+      );
+    }
+
     if (options.inMemory) {
       this.db = new DatabaseSync(':memory:');
     } else {

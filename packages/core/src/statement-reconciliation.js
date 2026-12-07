@@ -50,6 +50,13 @@ export class StatementReconciliation {
   importCsv({ receivingAccountId, csvText }) {
     const parsed = parseStatementCsv(csvText);
     if (parsed.error) return { error: parsed.error, lines: [] };
+    if (parsed.malformedRows && parsed.malformedRows.length > 0) {
+      return {
+        error: 'MALFORMED_CSV_ROWS',
+        malformedRows: parsed.malformedRows,
+        lines: []
+      };
+    }
     const lines = parsed.lines.map(line => this.applyLine(receivingAccountId, line));
     return {
       lines,

@@ -6,3 +6,6 @@ export * from './upi.js';
 export * from './upi-providers.js';
 export * from './contracts.js';
 export * from './state-machine.js';
+export * from './state-transitions.js';
+export * from './rate-limiter.js';
+export * from './secrets.js';

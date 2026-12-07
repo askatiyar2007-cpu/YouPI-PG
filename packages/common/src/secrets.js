@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import net from 'node:net';
 import { fileURLToPath } from 'node:url';
 import { encrypt, decrypt } from './crypto.js';
 
@@ -10,9 +11,87 @@ const SECRETS_DIR = path.resolve(__dirname, '../../../data/.secrets');
 
 const cache = new Map();
 
+const WEAK_SECRET_LITERALS = new Set([
+  'changeme',
+  'change-me',
+  'secret',
+  'password',
+  'default',
+  'jwt_secret',
+  'test-secret',
+  'youpi-dev-only-key',
+  'merchant_webhook_secret_for_wallet_store',
+  'dev-secret',
+  'admin',
+  '123456',
+  '12345678'
+]);
+
+function isProductionEnv() {
+  return String(process.env.NODE_ENV || '').trim().toLowerCase() === 'production';
+}
+
+export function clearSecretCacheForTests() {
+  cache.clear();
+}
+
 /**
- * Resolves a service secret: explicit env var first, else a random value
- * generated once and persisted under data/.secrets/ (shared by all local services).
+ * Checks whether a generic secret/token meets minimum production entropy/length rules.
+ * Returns null when acceptable, or a non-sensitive diagnostic reason string otherwise.
+ */
+export function getWeakSecretReason(value, { minLength = 32 } = {}) {
+  if (typeof value !== 'string' || !value.trim()) {
+    return 'must be a non-empty string';
+  }
+  const trimmed = value.trim();
+  if (trimmed.length < minLength) {
+    return `must be at least ${minLength} characters`;
+  }
+  const lower = trimmed.toLowerCase();
+  if (
+    WEAK_SECRET_LITERALS.has(lower) ||
+    lower.includes('placeholder') ||
+    lower.includes('changeme') ||
+    lower.includes('change-me') ||
+    lower.startsWith('dev-weak') ||
+    lower.startsWith('your_generated') ||
+    lower.startsWith('your_long') ||
+    lower.startsWith('your_random')
+  ) {
+    return 'matches a forbidden default or placeholder secret';
+  }
+  if (/^(.)\1+$/.test(trimmed) || /^(.{1,4})\1+$/.test(trimmed)) {
+    return 'has insufficient entropy (repeated pattern)';
+  }
+  return null;
+}
+
+/**
+ * Validates that an encryption master key is exactly 64 hex characters (32 bytes / 256-bit)
+ * and not a trivial/repeated placeholder pattern.
+ */
+export function validateEncryptionMasterKeyFormat(hexKey) {
+  if (typeof hexKey !== 'string' || !hexKey.trim()) {
+    return { valid: false, reason: 'must be a non-empty 64-character hex string' };
+  }
+  const trimmed = hexKey.trim();
+  if (!/^[0-9a-f]{64}$/i.test(trimmed)) {
+    return { valid: false, reason: 'must be exactly 64 hexadecimal characters (256-bit key)' };
+  }
+  const lower = trimmed.toLowerCase();
+  if (
+    /^([0-9a-f]{2})\1{31}$/.test(lower) ||
+    lower === '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
+  ) {
+    return { valid: false, reason: 'must not use a repeated-byte or trivial sequential key' };
+  }
+  return { valid: true, normalized: lower };
+}
+
+/**
+ * Resolves a service secret: explicit env var first.
+ * In NODE_ENV=production, NEVER falls back to local disk auto-generation (`data/.secrets/`) or cached dev secrets.
+ * Outside production, falls back to persisted `data/.secrets/` for local dev/tests.
  * @param {string} name file-safe secret name
  * @param {string} [envVar] env var that overrides the file
  * @returns {string}
@@ -20,6 +99,13 @@ const cache = new Map();
 export function resolveSecret(name, envVar) {
   const fromEnv = envVar ? (process.env[envVar] || '').trim() : '';
   if (fromEnv) return fromEnv;
+
+  if (isProductionEnv()) {
+    throw new Error(
+      `Missing required production secret environment variable: ${envVar || name}. Implicit disk fallback is disabled in NODE_ENV=production.`
+    );
+  }
+
   if (cache.has(name)) return cache.get(name);
 
   const file = path.join(SECRETS_DIR, name);
@@ -42,6 +128,115 @@ export function resolveSecret(name, envVar) {
   try { fs.chmodSync(file, 0o600); } catch {}
   cache.set(name, value);
   return value;
+}
+
+/**
+ * Resolves JWT_SECRET cleanly; fails closed in NODE_ENV=production if missing or weak.
+ */
+export function getJwtSecret() {
+  const val = resolveSecret('jwt_secret', 'JWT_SECRET');
+  if (isProductionEnv()) {
+    const weak = getWeakSecretReason(val, { minLength: 32 });
+    if (weak) {
+      throw new Error(`Invalid production JWT_SECRET: ${weak}`);
+    }
+  }
+  return val;
+}
+
+/**
+ * Validates all mandatory & optional configured secrets for production startup.
+ * Fails clearly naming only variable names and validation rules—never secret values.
+ */
+export function validateProductionSecrets({
+  env = process.env,
+  requireJwt = true,
+  requireEncryptionKey = true,
+  requireServiceTokens = true
+} = {}) {
+  const errors = [];
+
+  const encKey = String(env.ENCRYPTION_MASTER_KEY || '').trim();
+  if (requireEncryptionKey) {
+    if (!encKey) {
+      errors.push('ENCRYPTION_MASTER_KEY is required in production (64 hex chars / 256-bit)');
+    } else {
+      const check = validateEncryptionMasterKeyFormat(encKey);
+      if (!check.valid) errors.push(`ENCRYPTION_MASTER_KEY ${check.reason}`);
+    }
+  } else if (encKey) {
+    const check = validateEncryptionMasterKeyFormat(encKey);
+    if (!check.valid) errors.push(`ENCRYPTION_MASTER_KEY ${check.reason}`);
+  }
+
+  const prevRaw = String(env.ENCRYPTION_MASTER_KEY_PREVIOUS || '').trim();
+  if (prevRaw) {
+    for (const part of prevRaw.split(/[\s,]+/).filter(Boolean)) {
+      const check = validateEncryptionMasterKeyFormat(part);
+      if (!check.valid) {
+        errors.push(`ENCRYPTION_MASTER_KEY_PREVIOUS entry ${check.reason}`);
+        break;
+      }
+    }
+  }
+
+  const jwtSecret = String(env.JWT_SECRET || '').trim();
+  if (requireJwt) {
+    const weak = getWeakSecretReason(jwtSecret, { minLength: 32 });
+    if (weak) errors.push(`JWT_SECRET ${weak}`);
+  } else if (jwtSecret) {
+    const weak = getWeakSecretReason(jwtSecret, { minLength: 32 });
+    if (weak) errors.push(`JWT_SECRET ${weak}`);
+  }
+
+  const mandatoryTokens = requireServiceTokens ? ['ADMIN_API_TOKEN', 'OBSERVER_API_TOKEN'] : [];
+  for (const varName of mandatoryTokens) {
+    const weak = getWeakSecretReason(String(env[varName] || ''), { minLength: 32 });
+    if (weak) errors.push(`${varName} ${weak}`);
+  }
+  if (requireServiceTokens) {
+    const adminTok = String(env.ADMIN_API_TOKEN || '').trim();
+    const obsTok = String(env.OBSERVER_API_TOKEN || '').trim();
+    if (adminTok && obsTok && safeEqual(adminTok, obsTok)) {
+      errors.push('ADMIN_API_TOKEN and OBSERVER_API_TOKEN must be distinct secrets');
+    }
+  }
+
+  const optionalTokens = [
+    'CRON_SECRET',
+    'INTERNAL_SERVICE_TOKEN',
+    'DEVICE_CREDENTIAL_KEY',
+    'BLIND_INDEX_KEY',
+    'ANDROID_ENROLLMENT_SECRET',
+    'STATUS_TOKEN_KEY'
+  ];
+  for (const varName of optionalTokens) {
+    const val = String(env[varName] || '').trim();
+    if (val) {
+      const weak = getWeakSecretReason(val, { minLength: 32 });
+      if (weak) errors.push(`${varName} ${weak}`);
+    }
+  }
+
+  const prevStatusRaw = String(env.STATUS_TOKEN_KEY_PREVIOUS || '').trim();
+  if (prevStatusRaw) {
+    for (const part of prevStatusRaw.split(/[\s,]+/).filter(Boolean)) {
+      const weak = getWeakSecretReason(part, { minLength: 32 });
+      if (weak) {
+        errors.push(`STATUS_TOKEN_KEY_PREVIOUS entry ${weak}`);
+        break;
+      }
+    }
+  }
+
+  if (errors.length > 0) {
+    const err = new Error(`Production secret validation failed: ${errors.join('; ')}`);
+    err.code = 'INVALID_PRODUCTION_SECRETS';
+    err.validationErrors = errors;
+    throw err;
+  }
+
+  return { valid: true };
 }
 
 /** Constant-time string comparison (length-independent via hashing). */
@@ -200,9 +395,41 @@ export const LEGACY_DEFAULT_WEBHOOK_SECRET = 'merchant_webhook_secret_for_wallet
 
 /**
  * Master key for encrypting data at rest (merchant webhook secrets, OTPs).
- * Generated once and persisted alongside the other local secrets.
+ * In production, requires explicit valid 64-hex ENCRYPTION_MASTER_KEY env var.
+ * Outside production, resolves persistent local secret in `data/.secrets/`.
  */
-export const getEncryptionMasterKey = () => resolveSecret('encryption_master_key', 'ENCRYPTION_MASTER_KEY');
+export function getEncryptionMasterKey() {
+  const key = resolveSecret('encryption_master_key', 'ENCRYPTION_MASTER_KEY');
+  if (isProductionEnv()) {
+    const check = validateEncryptionMasterKeyFormat(key);
+    if (!check.valid) {
+      throw new Error(`Invalid production ENCRYPTION_MASTER_KEY: ${check.reason}`);
+    }
+    return check.normalized;
+  }
+  return key;
+}
+
+/**
+ * Resolves optional rotated previous encryption keys (`ENCRYPTION_MASTER_KEY_PREVIOUS`, comma/space separated)
+ * so key rotation preserves decryption access to existing database ciphertexts.
+ */
+export function getPreviousEncryptionMasterKeys(rawOverride = undefined) {
+  const raw =
+    rawOverride !== undefined
+      ? String(rawOverride || '')
+      : String(process.env.ENCRYPTION_MASTER_KEY_PREVIOUS || '');
+  if (!raw.trim()) return [];
+  const keys = [];
+  for (const token of raw.split(/[\s,]+/).filter(Boolean)) {
+    const check = validateEncryptionMasterKeyFormat(token);
+    if (!check.valid) {
+      throw new Error(`Invalid ENCRYPTION_MASTER_KEY_PREVIOUS entry: ${check.reason}`);
+    }
+    keys.push(check.normalized);
+  }
+  return keys;
+}
 
 /** Envelope prefix marking a stored value as AES-256-GCM ciphertext. */
 const ENC_PREFIX = 'enc:v1:';
@@ -223,16 +450,55 @@ export function encryptAtRest(plaintext) {
 }
 
 /**
- * Decrypts a stored value, transparently passing through values written before encryption
- * existed (plaintext) so existing databases keep working and get re-encrypted on next write.
+ * Decrypts a stored value, supporting key rotation via `previousMasterKeys` /
+ * `ENCRYPTION_MASTER_KEY_PREVIOUS`. Transparently passes through legacy unencrypted strings.
  */
-export function decryptAtRest(stored) {
+export function decryptAtRest(stored, options = {}) {
   if (!isEncryptedValue(stored)) return stored;
+  const cipherPayload = stored.slice(ENC_PREFIX.length);
+  const candidates = [];
+  const primary = options.masterKey || getEncryptionMasterKey();
+  if (primary) candidates.push(primary);
+  const previous = Array.isArray(options.previousMasterKeys)
+    ? options.previousMasterKeys
+    : getPreviousEncryptionMasterKeys();
+  for (const k of previous) {
+    if (k && !candidates.includes(k)) candidates.push(k);
+  }
+
+  for (const keyHex of candidates) {
+    try {
+      return decrypt(cipherPayload, keyHex);
+    } catch {
+      // Try next key in rotation keyring
+    }
+  }
+  // A value encrypted under a different/lost key must not silently become plaintext.
+  return null;
+}
+
+/**
+ * Re-encrypts a legacy/rotated value using the current primary master key without losing access.
+ */
+export function reencryptWithPrimaryKey(stored, options = {}) {
+  if (stored === null || stored === undefined || stored === '') {
+    return { value: stored, rotated: false, decrypted: true };
+  }
+  if (!isEncryptedValue(stored)) {
+    const primary = options.masterKey || getEncryptionMasterKey();
+    return { value: ENC_PREFIX + encrypt(String(stored), primary), rotated: true, decrypted: true };
+  }
+  const cipherPayload = stored.slice(ENC_PREFIX.length);
+  const primary = options.masterKey || getEncryptionMasterKey();
   try {
-    return decrypt(stored.slice(ENC_PREFIX.length), getEncryptionMasterKey());
+    decrypt(cipherPayload, primary);
+    return { value: stored, rotated: false, decrypted: true };
   } catch {
-    // A value encrypted under a different/lost key must not silently become plaintext.
-    return null;
+    const plaintext = decryptAtRest(stored, options);
+    if (plaintext === null) {
+      return { value: stored, rotated: false, decrypted: false };
+    }
+    return { value: ENC_PREFIX + encrypt(plaintext, primary), rotated: true, decrypted: true };
   }
 }
 
@@ -278,26 +544,130 @@ export function hasBearer(req, ...tokens) {
   return tokens.some(t => safeEqual(presented, t));
 }
 
-const BLOCKED_HOSTNAMES = new Set(['localhost', 'localhost.localdomain', 'ip6-localhost', 'ip6-loopback']);
+const BLOCKED_HOSTNAMES = new Set([
+  'localhost',
+  'localhost.localdomain',
+  'ip6-localhost',
+  'ip6-loopback',
+  'metadata',
+  'metadata.google.internal',
+  'metadata.goog'
+]);
 
-/** True for loopback, RFC1918, link-local, CGNAT, multicast and reserved IPv4/IPv6 ranges. */
-function isPrivateAddress(hostname) {
-  const lower = hostname.toLowerCase().replace(/^\[|\]$/g, '');
-  if (lower === '::1' || lower === '::' || lower === '0.0.0.0') return true;
-  if (lower.endsWith('.local') || lower.endsWith('.internal') || lower.endsWith('.localhost')) return true;
+const PRIVATE_IPV4_BLOCKLIST = new net.BlockList();
+// Non-public IPv4 CIDRs (RFC 1122, RFC 1918, RFC 6598 CGNAT, RFC 3927 link-local/metadata,
+// RFC 6890 special-use, RFC 2544 benchmarking, TEST-NET-1/2/3, 6to4 relay, multicast, reserved/broadcast)
+PRIVATE_IPV4_BLOCKLIST.addSubnet('0.0.0.0', 8, 'ipv4');
+PRIVATE_IPV4_BLOCKLIST.addSubnet('10.0.0.0', 8, 'ipv4');
+PRIVATE_IPV4_BLOCKLIST.addSubnet('100.64.0.0', 10, 'ipv4');
+PRIVATE_IPV4_BLOCKLIST.addSubnet('127.0.0.0', 8, 'ipv4');
+PRIVATE_IPV4_BLOCKLIST.addSubnet('169.254.0.0', 16, 'ipv4');
+PRIVATE_IPV4_BLOCKLIST.addSubnet('172.16.0.0', 12, 'ipv4');
+PRIVATE_IPV4_BLOCKLIST.addSubnet('192.0.0.0', 24, 'ipv4');
+PRIVATE_IPV4_BLOCKLIST.addSubnet('192.0.2.0', 24, 'ipv4');
+PRIVATE_IPV4_BLOCKLIST.addSubnet('192.88.99.0', 24, 'ipv4');
+PRIVATE_IPV4_BLOCKLIST.addSubnet('192.168.0.0', 16, 'ipv4');
+PRIVATE_IPV4_BLOCKLIST.addSubnet('198.18.0.0', 15, 'ipv4');
+PRIVATE_IPV4_BLOCKLIST.addSubnet('198.51.100.0', 24, 'ipv4');
+PRIVATE_IPV4_BLOCKLIST.addSubnet('203.0.113.0', 24, 'ipv4');
+PRIVATE_IPV4_BLOCKLIST.addSubnet('224.0.0.0', 4, 'ipv4');
+PRIVATE_IPV4_BLOCKLIST.addSubnet('240.0.0.0', 4, 'ipv4');
 
-  const v4 = lower.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
-  if (!v4) {
-    // Unique-local (fc00::/7) and link-local (fe80::/10) IPv6.
-    return /^f[cd][0-9a-f]{2}:/.test(lower) || /^fe[89ab][0-9a-f]:/.test(lower);
+const PRIVATE_IPV6_BLOCKLIST = new net.BlockList();
+// Non-public IPv6 CIDRs kept strictly separate from PRIVATE_IPV4_BLOCKLIST because Node's
+// BlockList cross-matches IPv4 checks against ::/8 via ::ffff:0:0/96 mapping.
+// Covers ::/96 (unspecified ::, loopback ::1, deprecated IPv4-compatible ::127.0.0.1),
+// IPv4-translated ::ffff:0:0:0/96, NAT64, Teredo, BMW, ORCHID, doc, 6to4, ULA, link-local, site-local, multicast.
+PRIVATE_IPV6_BLOCKLIST.addSubnet('::', 96, 'ipv6');
+PRIVATE_IPV6_BLOCKLIST.addSubnet('::ffff:0:0:0', 96, 'ipv6');
+PRIVATE_IPV6_BLOCKLIST.addSubnet('64:ff9b::', 96, 'ipv6');
+PRIVATE_IPV6_BLOCKLIST.addSubnet('64:ff9b:1::', 48, 'ipv6');
+PRIVATE_IPV6_BLOCKLIST.addSubnet('100::', 64, 'ipv6');
+PRIVATE_IPV6_BLOCKLIST.addSubnet('2001::', 32, 'ipv6');
+PRIVATE_IPV6_BLOCKLIST.addSubnet('2001:2::', 48, 'ipv6');
+PRIVATE_IPV6_BLOCKLIST.addSubnet('2001:10::', 28, 'ipv6');
+PRIVATE_IPV6_BLOCKLIST.addSubnet('2001:db8::', 32, 'ipv6');
+PRIVATE_IPV6_BLOCKLIST.addSubnet('2002::', 16, 'ipv6');
+PRIVATE_IPV6_BLOCKLIST.addSubnet('fc00::', 7, 'ipv6');
+PRIVATE_IPV6_BLOCKLIST.addSubnet('fe80::', 10, 'ipv6');
+PRIVATE_IPV6_BLOCKLIST.addSubnet('fec0::', 10, 'ipv6');
+PRIVATE_IPV6_BLOCKLIST.addSubnet('ff00::', 8, 'ipv6');
+
+const IPV4_MAPPED_V6_BLOCKLIST = new net.BlockList();
+IPV4_MAPPED_V6_BLOCKLIST.addSubnet('::ffff:0:0', 96, 'ipv6');
+
+function tryNormalizeNumericIpv4Literal(host) {
+  if (/^\d+$/.test(host) || /^0x[0-9a-f]+$/i.test(host) || /^\d+\.\d+$/.test(host) || /^0[0-7]+\./.test(host)) {
+    try {
+      const parsed = new URL(`http://${host}`);
+      if (net.isIPv4(parsed.hostname)) return parsed.hostname;
+    } catch {
+      return null;
+    }
   }
-  const [a, b] = [Number(v4[1]), Number(v4[2])];
-  if (a === 10 || a === 127 || a === 0) return true;
-  if (a === 172 && b >= 16 && b <= 31) return true;
-  if (a === 192 && b === 168) return true;
-  if (a === 169 && b === 254) return true;
-  if (a === 100 && b >= 64 && b <= 127) return true;
-  if (a >= 224) return true;
+  return null;
+}
+
+/** True for loopback, RFC1918, link-local, CGNAT, multicast, unspecified, transition IPv6, and internal addresses. */
+export function isPrivateNetworkAddress(hostname) {
+  let lower = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!lower) return true;
+  // Strip IPv6 zone index (e.g., fe80::1%eth0) and any trailing DNS root dots (e.g., localhost.)
+  const zoneIdx = lower.indexOf('%');
+  if (zoneIdx !== -1) lower = lower.slice(0, zoneIdx);
+  lower = lower.replace(/\.+$/, '');
+  if (!lower) return true;
+
+  if (BLOCKED_HOSTNAMES.has(lower)) return true;
+  if (
+    lower.endsWith('.local') ||
+    lower.endsWith('.internal') ||
+    lower.endsWith('.localhost') ||
+    lower.endsWith('.localdomain') ||
+    lower.endsWith('.arpa') ||
+    lower.endsWith('.intranet') ||
+    lower.endsWith('.corp') ||
+    lower.endsWith('.home') ||
+    lower.endsWith('.lan')
+  ) {
+    return true;
+  }
+
+  const normalizedNumericV4 = tryNormalizeNumericIpv4Literal(lower);
+  if (normalizedNumericV4) {
+    return PRIVATE_IPV4_BLOCKLIST.check(normalizedNumericV4, 'ipv4');
+  }
+
+  if (net.isIPv4(lower)) {
+    return PRIVATE_IPV4_BLOCKLIST.check(lower, 'ipv4');
+  }
+
+  if (net.isIPv6(lower)) {
+    if (PRIVATE_IPV6_BLOCKLIST.check(lower, 'ipv6')) return true;
+    // Unwrap compressed or full-length IPv4-mapped IPv6 (e.g. ::ffff:127.0.0.1 or 0:0:0:0:0:ffff:7f00:1)
+    if (IPV4_MAPPED_V6_BLOCKLIST.check(lower, 'ipv6')) {
+      try {
+        const canonical = new URL(`http://[${lower}]`).hostname.slice(1, -1);
+        const mapped = canonical.startsWith('::ffff:') ? canonical.slice(7) : '';
+        const hexMatch = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(mapped);
+        if (hexMatch) {
+          const hi = parseInt(hexMatch[1], 16);
+          const lo = parseInt(hexMatch[2], 16);
+          const dotted = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+          return isPrivateNetworkAddress(dotted);
+        }
+        return isPrivateNetworkAddress(mapped);
+      } catch {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // Reject malformed IPv4-like dotted quads (e.g., 999.0.0.1) as unsafe
+  const badQuad = lower.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (badQuad) return true;
+
   return false;
 }
 
@@ -306,7 +676,7 @@ function isPrivateAddress(hostname) {
  * so those are permitted only when explicitly opted in. Without the opt-in, private, loopback
  * and link-local targets (including the cloud metadata endpoint) are refused.
  */
-function privateWebhooksAllowed() {
+export function privateWebhooksAllowed() {
   return process.env.YOUPI_ALLOW_PRIVATE_WEBHOOKS === 'true';
 }
 
@@ -335,9 +705,9 @@ export function validateOutboundWebhookUrl(value) {
   if (url.username || url.password) {
     return { valid: false, error: 'Webhook URL must not embed credentials.' };
   }
-  const hostname = (url.hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+  const hostname = (url.hostname || '').toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
   if (!hostname) return { valid: false, error: 'Webhook URL must include a hostname.' };
-  if (!privateWebhooksAllowed() && (BLOCKED_HOSTNAMES.has(hostname) || isPrivateAddress(hostname))) {
+  if (!privateWebhooksAllowed() && (BLOCKED_HOSTNAMES.has(hostname) || isPrivateNetworkAddress(hostname))) {
     return {
       valid: false,
       error: 'Webhook URL must not point to a loopback or private network address (set YOUPI_ALLOW_PRIVATE_WEBHOOKS=true for self-hosted LAN targets).'
@@ -378,4 +748,160 @@ export function consumeOAuthState(state) {
   if (consumedStates.has(nonce)) return false;
   consumedStates.set(nonce, Number(expiresAt));
   return true;
+}
+
+/**
+ * Resolves dedicated status-token HMAC signing key, falling back cleanly to a domain-separated
+ * derivation from JWT_SECRET when STATUS_TOKEN_KEY is unset.
+ */
+export function getStatusTokenKey() {
+  const explicit = String(process.env.STATUS_TOKEN_KEY || '').trim();
+  if (explicit) return explicit;
+  return crypto
+    .createHmac('sha256', getJwtSecret())
+    .update('youpi:domain:order_status_token_v1')
+    .digest('hex');
+}
+
+/**
+ * Resolves optional rotated previous status token keys (`STATUS_TOKEN_KEY_PREVIOUS`, comma/space separated)
+ * so rotating STATUS_TOKEN_KEY or JWT_SECRET preserves verification of in-flight order status tokens.
+ */
+export function getPreviousStatusTokenKeys(rawOverride = undefined) {
+  const raw =
+    rawOverride !== undefined
+      ? String(rawOverride || '')
+      : String(process.env.STATUS_TOKEN_KEY_PREVIOUS || '');
+  if (!raw.trim()) return [];
+  const isProd = String(process.env.NODE_ENV || '').toLowerCase() === 'production';
+  const keys = [];
+  for (const token of raw.split(/[\s,]+/).filter(Boolean)) {
+    if (isProd) {
+      const weak = getWeakSecretReason(token, { minLength: 32 });
+      if (weak) {
+        throw new Error(`Invalid STATUS_TOKEN_KEY_PREVIOUS entry: ${weak}`);
+      }
+    }
+    if (!keys.includes(token)) keys.push(token);
+  }
+  return keys;
+}
+
+function signStatusTokenPayload(encodedPayload, signingKey = getStatusTokenKey()) {
+  return crypto
+    .createHmac('sha256', signingKey)
+    .update(`sttok:v1:${encodedPayload}`)
+    .digest('hex');
+}
+
+/**
+ * Mints a short-lived order-scoped (and optionally student-bound) HMAC-SHA256 status capability token.
+ * Prevents anonymous third parties from polling or enumerating payment statuses using orderId alone.
+ */
+export function issueOrderStatusToken({
+  paymentOrderId,
+  merchantId = '',
+  studentId = null,
+  ttlSeconds = 3600,
+  nowMs = Date.now()
+}) {
+  if (!paymentOrderId || typeof paymentOrderId !== 'string') {
+    throw new Error('paymentOrderId is required to issue a status token');
+  }
+  const safeTtlSecs = Math.max(30, Math.min(86400, Number(ttlSeconds || 3600)));
+  const payloadObj = {
+    v: 1,
+    ord: String(paymentOrderId),
+    merch: merchantId ? String(merchantId) : '',
+    stu: studentId ? String(studentId) : null,
+    iat: Math.floor(nowMs / 1000),
+    exp: Math.floor(nowMs / 1000) + safeTtlSecs
+  };
+  const encoded = Buffer.from(JSON.stringify(payloadObj), 'utf8').toString('base64url');
+  const mac = signStatusTokenPayload(encoded);
+  return `sttok_${encoded}.${mac}`;
+}
+
+export function redactStatusToken(token) {
+  if (!token || typeof token !== 'string') return '';
+  if (token.length <= 12) return 'sttok_***';
+  return `sttok_***${token.slice(-4)}`;
+}
+
+/**
+ * Verifies an order status capability token in constant time and checks expiration, orderId binding,
+ * merchantId binding, and required studentId binding whenever the token carries a `stu` claim.
+ */
+export function verifyOrderStatusToken(
+  token,
+  expectedPaymentOrderId,
+  { expectedStudentId = null, expectedMerchantId = null, nowMs = Date.now() } = {}
+) {
+  if (!token || typeof token !== 'string' || !token.startsWith('sttok_')) {
+    return { valid: false, statusCode: 401, reason: 'INVALID_STATUS_TOKEN' };
+  }
+  const rest = token.slice('sttok_'.length);
+  const dot = rest.indexOf('.');
+  if (dot <= 0) {
+    return { valid: false, statusCode: 401, reason: 'INVALID_STATUS_TOKEN' };
+  }
+  const encoded = rest.slice(0, dot);
+  const presentedMac = rest.slice(dot + 1);
+  if (!presentedMac) {
+    return { valid: false, statusCode: 401, reason: 'INVALID_STATUS_TOKEN' };
+  }
+  const candidateKeys = [getStatusTokenKey(), ...getPreviousStatusTokenKeys()];
+  const macValid = candidateKeys.some((candidateKey) =>
+    safeEqual(presentedMac, signStatusTokenPayload(encoded, candidateKey))
+  );
+  if (!macValid) {
+    return { valid: false, statusCode: 401, reason: 'INVALID_STATUS_TOKEN' };
+  }
+
+  let claims;
+  try {
+    claims = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8'));
+  } catch {
+    return { valid: false, statusCode: 401, reason: 'INVALID_STATUS_TOKEN' };
+  }
+
+  if (!claims || claims.v !== 1 || typeof claims.ord !== 'string' || !claims.ord) {
+    return { valid: false, statusCode: 401, reason: 'INVALID_STATUS_TOKEN' };
+  }
+  const nowSecs = Math.floor(nowMs / 1000);
+  if (!Number.isFinite(Number(claims.exp)) || !(Number(claims.exp) > nowSecs)) {
+    return { valid: false, statusCode: 401, reason: 'STATUS_TOKEN_EXPIRED' };
+  }
+  if (expectedPaymentOrderId && claims.ord !== String(expectedPaymentOrderId)) {
+    return { valid: false, statusCode: 403, reason: 'STATUS_TOKEN_ORDER_MISMATCH' };
+  }
+  if (expectedMerchantId && claims.merch && String(claims.merch) !== String(expectedMerchantId)) {
+    return { valid: false, statusCode: 403, reason: 'STATUS_TOKEN_MERCHANT_MISMATCH' };
+  }
+
+  const boundStudentId = typeof claims.stu === 'string' && claims.stu.trim() ? claims.stu.trim() : null;
+  if (boundStudentId) {
+    const cleanExpectedStudent =
+      typeof expectedStudentId === 'string'
+        ? expectedStudentId.trim()
+        : expectedStudentId != null
+          ? String(expectedStudentId).trim()
+          : '';
+    if (!cleanExpectedStudent || !/^[\w.:-]{1,128}$/.test(cleanExpectedStudent)) {
+      return { valid: false, statusCode: 403, reason: 'STATUS_TOKEN_STUDENT_ID_REQUIRED' };
+    }
+    if (!safeEqual(boundStudentId, cleanExpectedStudent)) {
+      return { valid: false, statusCode: 403, reason: 'STATUS_TOKEN_STUDENT_MISMATCH' };
+    }
+  } else if (expectedStudentId && String(expectedStudentId).trim()) {
+    return { valid: false, statusCode: 403, reason: 'STATUS_TOKEN_STUDENT_MISMATCH' };
+  }
+
+  return {
+    valid: true,
+    paymentOrderId: claims.ord,
+    merchantId: claims.merch || null,
+    studentId: boundStudentId,
+    expiresAtMs: Number(claims.exp) * 1000
+  };
 }

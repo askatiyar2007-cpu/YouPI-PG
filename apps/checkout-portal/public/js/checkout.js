@@ -273,8 +273,25 @@
       return '/';
     }
 
+    function isV2CheckoutSession(candidate = null) {
+      const src = candidate || (typeof state !== 'undefined' ? state : null);
+      if (src && (src.gatewayApiVersion === 'v2' || String(src.paymentOrderId || '').startsWith('ord_'))) return true;
+      return typeof PAYMENT_ID === 'string' && PAYMENT_ID.startsWith('ord_');
+    }
+
     // Retry / Close on Expired or Failed session
     function handleRetryNewPayment() {
+      if (isV2CheckoutSession()) {
+        if (state && state.canRetry) {
+          executeRetryNewPayment();
+          return;
+        }
+        const safeReturn = sanitizeRedirectUrl(state && state.returnUrl);
+        if (safeReturn && window.parent === window) {
+          window.location.href = safeReturn;
+          return;
+        }
+      }
       if (typeof handleEndAndStartNewPayment === 'function') {
         handleEndAndStartNewPayment();
         return;
@@ -327,10 +344,12 @@
           type: 'YOUPI_PAYMENT_HOOK',
           action,
           paymentId: PAYMENT_ID,
-          orderId: state?.orderId,
+          orderId: state?.orderId || state?.merchantOrderId,
           details
         });
       } catch { }
+
+      if (isV2CheckoutSession()) return;
 
       fetch(`${API_BASE}/api/v1/checkout/${PAYMENT_ID}/trigger-hook`, {
         method: 'POST',
@@ -1459,10 +1478,16 @@
 
     async function loadState() {
       try {
-        await DeviceIdentity.getOrRegister();
+        const isV2 = isV2CheckoutSession();
+        if (!isV2) {
+          await DeviceIdentity.getOrRegister();
+        }
         const headers = getApiHeaders();
 
-        const res = await fetch(`${API_BASE}/api/v1/checkout/${PAYMENT_ID}/state`, { headers });
+        const endpoint = isV2
+          ? `${API_BASE}/api/v2/checkout/${PAYMENT_ID}/state`
+          : `${API_BASE}/api/v1/checkout/${PAYMENT_ID}/state`;
+        const res = await fetch(endpoint, { headers, credentials: 'same-origin' });
         const data = await res.json().catch(() => ({}));
 
         if (res.status === 409 || data.error === 'DUPLICATE_SESSION_DETECTED') {
@@ -1839,7 +1864,7 @@
       }
 
       // --- 2. TERMINAL PAYMENT STATES (TERMINAL & OVER) ---
-      if (['SUCCESS', 'CANCELLED', 'EXPIRED', 'FAILED'].includes(data.status)) {
+      if (['SUCCESS', 'OBSERVED_SUCCESS', 'RECONCILED', 'MANUAL_REVIEW', 'CANCELLED', 'EXPIRED', 'FAILED', 'REFUND_PENDING', 'REFUNDED'].includes(data.status)) {
         if (queuePollTimer) { clearInterval(queuePollTimer); queuePollTimer = null; }
         if (countdownTimer) { clearInterval(countdownTimer); countdownTimer = null; }
         setGatewayAuthMode(false);
@@ -1912,13 +1937,65 @@
           }
           const btnAction = document.getElementById('btnFailedAction');
           if (btnAction) {
-            btnAction.textContent = isExpired ? 'Start New Payment' : 'Try Again';
-            btnAction.onclick = () => handleRetryNewPayment();
+            if (isV2CheckoutSession(data) && !data.canRetry) {
+              const safeReturn = sanitizeRedirectUrl(data.returnUrl || state?.returnUrl || null);
+              if (safeReturn) {
+                btnAction.style.display = 'inline-flex';
+                btnAction.textContent = 'Return to Store';
+                btnAction.onclick = () => {
+                  if (window.parent === window) window.location.href = safeReturn;
+                  else postToMerchant({ event: 'youpi.payment_failed', redirectUrl: safeReturn, data });
+                };
+              } else {
+                btnAction.style.display = 'none';
+              }
+            } else {
+              btnAction.style.display = '';
+              btnAction.textContent = isExpired ? 'Start New Payment' : 'Try Again';
+              btnAction.onclick = () => handleRetryNewPayment();
+            }
           }
           return;
         }
 
-        if (data.status === 'SUCCESS') {
+        if (data.status === 'MANUAL_REVIEW') {
+          closeProcessingModal();
+          closeCancelPaymentModal();
+          const bar = document.getElementById('paymentMethodSelectorBar');
+          if (bar) bar.style.display = 'none';
+          hideAllContent();
+          const failedView = document.getElementById('viewFailedContent');
+          if (failedView) failedView.hidden = false;
+          const footer = document.getElementById('ypgStickyFooter');
+          if (footer) footer.style.display = 'none';
+          const titleEl = document.getElementById('failedTitleText');
+          if (titleEl) titleEl.textContent = 'Payment held for review';
+          const descEl = document.getElementById('failedDescriptionText');
+          if (descEl) descEl.textContent = 'This payment is held for manual review and requires reconciliation confirmation.';
+          try {
+            postToMerchant({ event: 'youpi.payment_manual_review', data: data });
+          } catch (e) { }
+          return;
+        }
+
+        if (data.status === 'REFUND_PENDING' || data.status === 'REFUNDED') {
+          closeProcessingModal();
+          closeCancelPaymentModal();
+          const bar = document.getElementById('paymentMethodSelectorBar');
+          if (bar) bar.style.display = 'none';
+          hideAllContent();
+          const failedView = document.getElementById('viewFailedContent');
+          if (failedView) failedView.hidden = false;
+          const footer = document.getElementById('ypgStickyFooter');
+          if (footer) footer.style.display = 'none';
+          const titleEl = document.getElementById('failedTitleText');
+          if (titleEl) titleEl.textContent = data.status === 'REFUNDED' ? 'Payment Refunded' : 'Refund In Progress';
+          const descEl = document.getElementById('failedDescriptionText');
+          if (descEl) descEl.textContent = data.status === 'REFUNDED' ? 'This payment has been refunded.' : 'Refund is currently being settled.';
+          return;
+        }
+
+        if (data.status === 'SUCCESS' || data.status === 'OBSERVED_SUCCESS' || data.status === 'RECONCILED') {
           closeProcessingModal();
           closeCancelPaymentModal();
           const bar = document.getElementById('paymentMethodSelectorBar');
@@ -1945,17 +2022,28 @@
               codApiBox.style.display = 'block';
               codApiUrl.textContent = `${API_BASE}/api/v1/orders/${data.orderId}/cod`;
             }
+          } else if (data.status === 'OBSERVED_SUCCESS') {
+            if (titleEl) titleEl.textContent = 'Payment observed';
+            if (descEl) descEl.textContent = 'A bank alert matched this payment. It is not confirmed against a bank statement yet.';
+            if (codApiBox) codApiBox.style.display = 'none';
+          } else if (data.status === 'RECONCILED') {
+            if (titleEl) titleEl.textContent = 'Payment reconciled';
+            if (descEl) descEl.textContent = 'This payment was matched to a bank statement.';
+            if (codApiBox) codApiBox.style.display = 'none';
           } else {
             if (titleEl) titleEl.textContent = 'Payment Successful!';
             if (descEl) descEl.textContent = 'Your payment was automatically verified.';
             if (codApiBox) codApiBox.style.display = 'none';
           }
 
-          emitTriggerHook('PAYMENT_COMPLETED', { amount: data.amount, method: data.method, isCod: isCodOrder });
+          emitTriggerHook('PAYMENT_COMPLETED', { amount: data.amount, method: data.method, isCod: isCodOrder, status: data.status });
 
           try {
+            const merchantEvent = data.status === 'OBSERVED_SUCCESS'
+              ? 'youpi.payment_observed'
+              : (data.status === 'RECONCILED' ? 'youpi.payment_reconciled' : 'youpi.payment_success');
             postToMerchant({
-              event: 'youpi.payment_success',
+              event: merchantEvent,
               data: data
             });
           } catch (e) { }
@@ -2033,7 +2121,8 @@
           activeToken = preserved.token || activeToken;
         }
       }
-      const hasCustomer = Boolean(data.customer || activeCustomer);
+      const isV2 = isV2CheckoutSession(data);
+      const hasCustomer = isV2 ? true : Boolean(data.customer || activeCustomer);
 
       if (!hasCustomer) {
         setGatewayAuthMode(true);
@@ -2047,7 +2136,7 @@
       }
 
       // Authenticated Customer
-      if (activeCustomer) {
+      if (!isV2 && activeCustomer) {
         updateCustomerDisplay(activeCustomer);
         // Automatically bind customer to the payment session if session is INITIATED or unbound
         if (activeToken && PAYMENT_ID && (!data.customer || data.status === 'INITIATED')) {
@@ -2088,7 +2177,7 @@
         queuePollTimer = null;
       }
 
-      if (data.status === 'ACTIVE' || (data.status === 'INITIATED' && (data.timeRemainingSeconds > 0 || data.expiresAt))) {
+      if (data.status === 'ACTIVE' || data.status === 'PENDING' || (data.status === 'INITIATED' && (data.timeRemainingSeconds > 0 || data.expiresAt))) {
         renderMethodSelectorBar(data);
 
         hideAllContent();
@@ -2125,7 +2214,7 @@
           const remainingSec = (data.timeRemainingSeconds !== undefined && data.timeRemainingSeconds !== null) ? Number(data.timeRemainingSeconds) : 300;
           const targetExpiry = data.expiresAt || new Date(Date.now() + remainingSec * 1000).toISOString();
 
-          if (remainingSec <= 0 && data.status === 'ACTIVE') {
+          if (remainingSec <= 0 && (data.status === 'ACTIVE' || data.status === 'PENDING')) {
             const tText = document.getElementById('activeTimerText');
             if (tText) tText.textContent = 'Expired';
             if (btnContinue) btnContinue.style.display = 'none';
@@ -2154,14 +2243,16 @@
             if (tText) tText.textContent = 'Expired';
             if (btnContinue) btnContinue.style.display = 'none';
             closeProcessingModal();
-            fetch(`${API_BASE}/api/v1/checkout/${PAYMENT_ID}/expire`, { method: 'POST' }).catch(() => { });
+            if (!isV2CheckoutSession(data)) {
+              fetch(`${API_BASE}/api/v1/checkout/${PAYMENT_ID}/expire`, { method: 'POST' }).catch(() => { });
+            }
             loadState();
           }, targetExpiry);
         }
         return;
       }
 
-      if (data.status === 'PROCESSING') {
+      if (data.status === 'PROCESSING' || data.status === 'PENDING_VERIFICATION') {
         const bar = document.getElementById('paymentMethodSelectorBar');
         if (bar) bar.style.display = 'none';
 
@@ -2365,9 +2456,13 @@
       if (progressView) progressView.style.display = 'flex';
 
       try {
-        await fetch(`${API_BASE}/api/v1/checkout/${PAYMENT_ID}/cancel`, {
+        const cancelUrl = isV2CheckoutSession()
+          ? `${API_BASE}/api/v2/checkout/${PAYMENT_ID}/cancel`
+          : `${API_BASE}/api/v1/checkout/${PAYMENT_ID}/cancel`;
+        await fetch(cancelUrl, {
           method: 'POST',
-          headers: getApiHeaders()
+          headers: getApiHeaders(),
+          credentials: 'same-origin'
         });
       } catch (e) { }
 
@@ -2414,8 +2509,15 @@
       emitTriggerHook('PAYMENT_DONE_CLICKED');
 
       try {
-        const res = await fetch(`${API_BASE}/api/v1/checkout/${PAYMENT_ID}/payment-done`, {
-          method: 'POST'
+        const isV2 = isV2CheckoutSession();
+        const submitUrl = isV2
+          ? `${API_BASE}/api/v2/checkout/${PAYMENT_ID}/customer-submitted`
+          : `${API_BASE}/api/v1/checkout/${PAYMENT_ID}/payment-done`;
+        const res = await fetch(submitUrl, {
+          method: 'POST',
+          headers: isV2 ? getApiHeaders({ 'Content-Type': 'application/json' }) : undefined,
+          credentials: 'same-origin',
+          ...(isV2 ? { body: '{}' } : {})
         });
         if (res.ok) {
           loadState();
@@ -2443,9 +2545,15 @@
           headers['Authorization'] = `Bearer ${token}`;
           headers['x-customer-token'] = token;
         }
-        const res = await fetch(`${API_BASE}/api/v1/checkout/${PAYMENT_ID}/retry-new-payment`, {
+        const isV2 = isV2CheckoutSession();
+        const retryUrl = isV2
+          ? `${API_BASE}/api/v2/checkout/${PAYMENT_ID}/retry`
+          : `${API_BASE}/api/v1/checkout/${PAYMENT_ID}/retry-new-payment`;
+        const res = await fetch(retryUrl, {
           method: 'POST',
-          headers
+          headers,
+          credentials: 'same-origin',
+          ...(isV2 ? { body: '{}' } : {})
         });
         if (res.ok) {
           const conflictModal = document.getElementById('activeConflictModal');
@@ -2639,6 +2747,7 @@
 
     // --- SSE REALTIME STREAM (AUTOMATIC OBSERVER & CASHIER INTEGRATION) ---
     function connectSse() {
+      if (isV2CheckoutSession()) return;
       if (sse) {
         try { sse.close(); } catch (e) { }
         sse = null;
@@ -2697,7 +2806,7 @@
 
     // Continuous 2-second fallback polling: guarantees instant response when cashier confirms/declines or queues clear
     setInterval(() => {
-      if (state && (state.status === 'SUCCESS' || state.status === 'FAILED' || state.status === 'EXPIRED' || state.status === 'BLOCKED' || state.isBanned)) {
+      if (state && ['SUCCESS', 'OBSERVED_SUCCESS', 'RECONCILED', 'MANUAL_REVIEW', 'FAILED', 'EXPIRED', 'CANCELLED', 'REFUNDED', 'BLOCKED'].includes(state.status) || state?.isBanned) {
         return;
       }
       loadState();

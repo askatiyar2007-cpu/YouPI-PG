@@ -61,9 +61,19 @@ export function authGuard(req, res, pathname, url) {
     (level === 'observer' && safeEqual(presented, getObserverToken()))
   );
 
-  // If level is observer and an X-Device-Id is presented, pass to route handler for device verification
-  const deviceId = req.headers['x-device-id'];
-  const isDeviceRequest = level === 'observer' && Boolean(deviceId);
+  // Only explicitly authenticated observer/poller routes may delegate to cryptographic device auth
+  // (`X-Device-Id` + either `X-Device-Token` or `X-Device-Signature`). Admin paths such as
+  // `/api/v1/admin/gmail/credentials` MUST NEVER accept arbitrary `X-Device-Id` headers.
+  const isDevicePollerPath =
+    (method === 'POST' && pathname === '/api/v1/pollers/events') ||
+    (method === 'GET' && pathname === '/api/v1/pollers/active-window');
+  const deviceId = String(req.headers['x-device-id'] || '').trim();
+  const hasDeviceCredential = Boolean(
+    String(req.headers['x-device-token'] || '').trim() ||
+    String(req.headers['x-device-signature'] || '').trim() ||
+    String(req.headers['x-signature'] || '').trim()
+  );
+  const isDeviceRequest = level === 'observer' && isDevicePollerPath && Boolean(deviceId) && hasDeviceCredential;
 
   if (isBearerOk || isDeviceRequest) return false;
 

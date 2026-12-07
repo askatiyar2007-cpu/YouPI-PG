@@ -17,6 +17,11 @@ console.log('====================================================');
 console.log('🚀 Starting YOUPI PG (Development / Localhost Mode)');
 console.log('====================================================');
 
+// Local development launcher explicitly allows legacy SQLite only when Postgres DATABASE_URL is absent
+if (!process.env.DATABASE_URL && !process.env.YOUPI_ALLOW_DEV_LEGACY_SQLITE) {
+  process.env.YOUPI_ALLOW_DEV_LEGACY_SQLITE = 'true';
+}
+
 // 1. Run database migrations & seeds
 console.log('[1/2] Checking and applying database migrations...');
 const migrationResult = runMigrations();

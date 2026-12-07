@@ -275,9 +275,13 @@ public class MainActivity extends Activity {
         }
 
         // SMS permission status
-        boolean hasSms = checkSelfPermission(Manifest.permission.RECEIVE_SMS) == PackageManager.PERMISSION_GRANTED &&
-                         checkSelfPermission(Manifest.permission.READ_SMS) == PackageManager.PERMISSION_GRANTED;
-        if (hasSms) {
+        boolean hasSms = !BuildConfig.ENABLE_SMS_RECEIVER || (
+                         checkSelfPermission(Manifest.permission.RECEIVE_SMS) == PackageManager.PERMISSION_GRANTED &&
+                         checkSelfPermission(Manifest.permission.READ_SMS) == PackageManager.PERMISSION_GRANTED);
+        if (!BuildConfig.ENABLE_SMS_RECEIVER) {
+            tvSmsStatus.setText("✉️ SMS Capture: DISABLED (Play-Safe NotificationListener Flavor)");
+            tvSmsStatus.setTextColor(Color.parseColor("#10b981"));
+        } else if (hasSms) {
             tvSmsStatus.setText("✉️ Bank SMS Interceptor: GRANTED");
             tvSmsStatus.setTextColor(Color.parseColor("#10b981"));
         } else {
@@ -323,8 +327,9 @@ public class MainActivity extends Activity {
         android.content.SharedPreferences prefs = getSharedPreferences("mittopay_gateway_prefs", MODE_PRIVATE);
         boolean disclosureAccepted = prefs.getBoolean("prominent_disclosure_accepted", false);
 
-        if (!disclosureAccepted && (checkSelfPermission(Manifest.permission.RECEIVE_SMS) != PackageManager.PERMISSION_GRANTED ||
-                                   checkSelfPermission(Manifest.permission.READ_SMS) != PackageManager.PERMISSION_GRANTED)) {
+        if (BuildConfig.ENABLE_SMS_RECEIVER && !disclosureAccepted &&
+            (checkSelfPermission(Manifest.permission.RECEIVE_SMS) != PackageManager.PERMISSION_GRANTED ||
+             checkSelfPermission(Manifest.permission.READ_SMS) != PackageManager.PERMISSION_GRANTED)) {
             showProminentDisclosureDialog();
             return;
         }
@@ -362,11 +367,13 @@ public class MainActivity extends Activity {
     private void promptPermissionsActual() {
         List<String> perms = new ArrayList<>();
 
-        if (checkSelfPermission(Manifest.permission.RECEIVE_SMS) != PackageManager.PERMISSION_GRANTED) {
-            perms.add(Manifest.permission.RECEIVE_SMS);
-        }
-        if (checkSelfPermission(Manifest.permission.READ_SMS) != PackageManager.PERMISSION_GRANTED) {
-            perms.add(Manifest.permission.READ_SMS);
+        if (BuildConfig.ENABLE_SMS_RECEIVER) {
+            if (checkSelfPermission(Manifest.permission.RECEIVE_SMS) != PackageManager.PERMISSION_GRANTED) {
+                perms.add(Manifest.permission.RECEIVE_SMS);
+            }
+            if (checkSelfPermission(Manifest.permission.READ_SMS) != PackageManager.PERMISSION_GRANTED) {
+                perms.add(Manifest.permission.READ_SMS);
+            }
         }
         if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
             perms.add(Manifest.permission.CAMERA);
@@ -427,13 +434,13 @@ public class MainActivity extends Activity {
             org.json.JSONObject json = new org.json.JSONObject(rawPayload.trim());
 
             String type = json.optString("type", "");
-            if (!"YOUPI_SMS_GATEWAY_PAIR".equals(type)) {
+            if (!"YOUPI_SMS_GATEWAY_PAIR".equals(type) && !"YOUPI_ANDROID_OBSERVER_PAIR_V2".equals(type)) {
                 Toast.makeText(this, "INVALID YOUPI PAIRING QR", Toast.LENGTH_LONG).show();
                 return;
             }
 
             String version = json.optString("version", "v1");
-            if (!"v1".equals(version)) {
+            if (!"v1".equals(version) && !"v2".equals(version)) {
                 Toast.makeText(this, "INVALID YOUPI PAIRING QR", Toast.LENGTH_LONG).show();
                 return;
             }
@@ -450,7 +457,7 @@ public class MainActivity extends Activity {
                 return;
             }
 
-            final String token = json.optString("enrollmentToken", json.optString("token", ""));
+            final String token = json.optString("pairToken", json.optString("enrollmentToken", json.optString("token", "")));
             if (token.isEmpty()) {
                 Toast.makeText(this, "INVALID YOUPI PAIRING QR", Toast.LENGTH_LONG).show();
                 return;
