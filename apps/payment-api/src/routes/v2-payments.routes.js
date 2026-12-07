@@ -10,7 +10,7 @@ import {
 } from '@youpi/common';
 import {
   classifyPostgresError
-} from '@youpi/db';
+} from '@youpi/db/pg';
 import { HttpServer } from '../server.js';
 import {
   getBearerToken,
@@ -641,6 +641,13 @@ export function registerV2PaymentRoutes(
       if (view?.conflict) {
         return HttpServer.json(res, view.httpStatus || 409, view);
       }
+      if (
+        process.env.VERCEL === '1' &&
+        process.env.OUTBOX_INLINE_DRAIN_ON_SETTLE !== 'false' &&
+        typeof outboxWorker?.runOnce === 'function'
+      ) {
+        await outboxWorker.runOnce({ sweepTimeouts: false, maxJobs: 3, timeBudgetMs: 3500, skipGmailPoll: true }).catch(() => {});
+      }
       return HttpServer.json(res, 200, view);
     } catch (err) {
       return handleRouteError(res, err);
@@ -715,24 +722,45 @@ export function registerV2PaymentRoutes(
         csvText: body.csvText ?? body.csv ?? '',
         actorId: body.actorId || 'admin-statement-importer'
       });
+      if (
+        process.env.VERCEL === '1' &&
+        process.env.OUTBOX_INLINE_DRAIN_ON_SETTLE !== 'false' &&
+        Number(summary?.reconciled || 0) > 0 &&
+        typeof outboxWorker?.runOnce === 'function'
+      ) {
+        await outboxWorker.runOnce({ sweepTimeouts: false, maxJobs: 3, timeBudgetMs: 3500, skipGmailPoll: true }).catch(() => {});
+      }
       return HttpServer.json(res, 200, summary);
     } catch (err) {
       return handleRouteError(res, err);
     }
   });
 
-  // Serverless-friendly outbox/timeout drain endpoint + job visibility
-  server.post('/api/v2/jobs/drain', async (req, res) => {
+  // Serverless-friendly outbox/timeout drain endpoint + job visibility (GET for Vercel Cron + POST for manual ops)
+  async function handleJobsDrain(req, res) {
     try {
       if (!isCronOrAdminAuthorized(req)) {
         return HttpServer.json(res, 401, { error: 'Admin or CRON_SECRET required', code: 'AUTH_REQUIRED' });
       }
-      const result = await outboxWorker.runOnce({ sweepTimeouts: true });
+      const isGet = String(req.method || 'POST').toUpperCase() === 'GET';
+      const maxJobs = req.query?.maxJobs ? Math.max(1, Math.min(25, Number(req.query.maxJobs))) : null;
+      const timeBudgetMs = req.query?.timeBudgetMs
+        ? Math.max(1000, Math.min(50000, Number(req.query.timeBudgetMs)))
+        : null;
+      const result = await outboxWorker.runOnce({
+        sweepTimeouts: true,
+        ...(maxJobs ? { maxJobs } : {}),
+        ...(timeBudgetMs ? { timeBudgetMs } : {}),
+        ...(isGet && req.query?.includeGmail !== 'true' ? { skipGmailPoll: true } : {})
+      });
       return HttpServer.json(res, 200, { ok: true, ...result });
     } catch (err) {
       return handleRouteError(res, err);
     }
-  });
+  }
+
+  server.get('/api/v2/jobs/drain', handleJobsDrain);
+  server.post('/api/v2/jobs/drain', handleJobsDrain);
 
   server.get('/api/v2/jobs', async (req, res) => {
     try {

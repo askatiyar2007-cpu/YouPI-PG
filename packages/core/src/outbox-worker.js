@@ -13,7 +13,7 @@ import {
   PgBackgroundJobRepository,
   PgMerchantRepository,
   PgPaymentOrderRepository
-} from '@youpi/db';
+} from '@youpi/db/pg';
 
 const DEFAULT_MAX_WEBHOOK_RESPONSE_BYTES = 64 * 1024;
 const DEFAULT_CONNECT_TIMEOUT_MS = 3000;
@@ -53,13 +53,15 @@ export class DurableOutboxWorker {
    * }} [options]
    */
   constructor(pgDb, options = {}) {
+    const isServerless = Boolean(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME);
     this.db = pgDb;
     this.workerId = options.workerId || `worker-${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
     this.jobRepo = options.jobRepo || new PgBackgroundJobRepository(pgDb);
     this.merchantRepo = options.merchantRepo || new PgMerchantRepository(pgDb);
     this.orderRepo = options.orderRepo || new PgPaymentOrderRepository(pgDb);
-    this.leaseSeconds = Number(options.leaseSeconds ?? process.env.OUTBOX_LEASE_SECONDS ?? 30);
-    this.batchSize = Number(options.batchSize ?? 20);
+    this.leaseSeconds = Number(options.leaseSeconds ?? process.env.OUTBOX_LEASE_SECONDS ?? (isServerless ? 75 : 30));
+    this.batchSize = Number(options.batchSize ?? process.env.OUTBOX_BATCH_SIZE ?? (isServerless ? 10 : 20));
+    this.timeBudgetMs = Number(options.timeBudgetMs ?? process.env.OUTBOX_TIME_BUDGET_MS ?? (isServerless ? 25000 : 0));
     this.pollIntervalMs = Number(options.pollIntervalMs ?? process.env.OUTBOX_WORKER_POLL_MS ?? 1000);
     this.webhookTimeoutMs = Number(options.webhookTimeoutMs ?? 5000);
     this.httpDeliver = options.httpDeliver || defaultWebhookHttpDeliver;
@@ -71,6 +73,8 @@ export class DurableOutboxWorker {
     this.metrics = {
       runsTotal: 0,
       reclaimedLeasesTotal: 0,
+      deadLetteredExpiredTotal: 0,
+      releasedUnstartedTotal: 0,
       webhookRetriesTotal: 0,
       webhookDeadLettersTotal: 0,
       webhookDeliveredTotal: 0,
@@ -83,7 +87,11 @@ export class DurableOutboxWorker {
   /**
    * Executes one full crash-recoverable drain tick (suitable for cron invocation and tests).
    */
-  async runOnce({ sweepTimeouts = true } = {}) {
+  async runOnce({ sweepTimeouts = true, maxJobs = null, timeBudgetMs = null, skipGmailPoll = false } = {}) {
+    const effectiveLimit = Math.max(1, Math.min(50, Number(maxJobs ?? this.batchSize ?? 10)));
+    const effectiveBudgetMs = Math.max(0, Number(timeBudgetMs ?? this.timeBudgetMs ?? 0));
+    const deadlineMs = effectiveBudgetMs > 0 ? Date.now() + effectiveBudgetMs : null;
+
     const summary = {
       workerId: this.workerId,
       claimed: 0,
@@ -91,6 +99,9 @@ export class DurableOutboxWorker {
       failed: 0,
       deadLettered: 0,
       reclaimedLeases: 0,
+      deadLetteredExpired: 0,
+      releasedUnstarted: 0,
+      timedOutBudget: false,
       sweptExpiredCount: 0
     };
     this.metrics.runsTotal += 1;
@@ -105,15 +116,29 @@ export class DurableOutboxWorker {
 
     const jobs = await this.jobRepo.claimNextBatch({
       workerId: this.workerId,
-      limit: this.batchSize,
+      limit: effectiveLimit,
       leaseSeconds: this.leaseSeconds
     });
 
     summary.reclaimedLeases = Number(this.jobRepo.lastReclaimedCount || 0);
+    summary.deadLetteredExpired = Number(this.jobRepo.lastDeadLetteredExpiredCount || 0);
     this.metrics.reclaimedLeasesTotal += summary.reclaimedLeases;
+    this.metrics.deadLetteredExpiredTotal += summary.deadLetteredExpired;
     summary.claimed = jobs.length;
 
-    for (const job of jobs) {
+    for (let idx = 0; idx < jobs.length; idx += 1) {
+      if (deadlineMs && Date.now() >= deadlineMs) {
+        const remainingIds = jobs.slice(idx).map((j) => j.id);
+        if (remainingIds.length > 0 && typeof this.jobRepo.releaseUnstartedJobs === 'function') {
+          await this.jobRepo.releaseUnstartedJobs(remainingIds, this.workerId);
+        }
+        summary.releasedUnstarted = remainingIds.length;
+        summary.timedOutBudget = true;
+        this.metrics.releasedUnstartedTotal += remainingIds.length;
+        break;
+      }
+
+      const job = jobs[idx];
       try {
         await this._executeJob(job);
         await this.jobRepo.completeJob(job.id, this.workerId);
@@ -138,11 +163,18 @@ export class DurableOutboxWorker {
     }
 
     if (
+      !skipGmailPoll &&
       this.gmailObserverService &&
-      String(process.env.GMAIL_OBSERVER_POLL_ENABLED || '').trim().toLowerCase() === 'true'
+      String(process.env.GMAIL_OBSERVER_POLL_ENABLED || '').trim().toLowerCase() === 'true' &&
+      (!deadlineMs || Date.now() < deadlineMs - 2000)
     ) {
       try {
-        summary.gmailPoll = await this.gmailObserverService.pollAllActive({ staleAfterSeconds: 45, limit: 20 });
+        const gmailBudgetMs = deadlineMs ? Math.max(1000, deadlineMs - Date.now()) : 0;
+        summary.gmailPoll = await this.gmailObserverService.pollAllActive({
+          staleAfterSeconds: 45,
+          limit: 20,
+          timeBudgetMs: gmailBudgetMs
+        });
       } catch (err) {
         summary.gmailPollError = err?.message || 'Gmail observer poll failed';
       }

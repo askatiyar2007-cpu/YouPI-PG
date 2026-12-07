@@ -88,8 +88,9 @@ export function resolvePostgresPoolConfig(options = {}) {
           }
         : false;
 
-  const max = Math.max(1, Number(options.max ?? process.env.PG_POOL_MAX ?? 20));
-  const min = Math.max(0, Math.min(max, Number(options.min ?? process.env.PG_POOL_MIN ?? 2)));
+  const isServerless = Boolean(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME);
+  const max = Math.max(1, Number(options.max ?? process.env.PG_POOL_MAX ?? (isServerless ? 5 : 20)));
+  const min = Math.max(0, Math.min(max, Number(options.min ?? process.env.PG_POOL_MIN ?? (isServerless ? 0 : 2))));
   const maxWaiters = Math.max(
     0,
     Number(options.maxWaiters ?? process.env.PG_POOL_MAX_WAITERS ?? max * 4)
@@ -114,7 +115,14 @@ export function resolvePostgresPoolConfig(options = {}) {
     min,
     maxWaiters,
     acquireTimeoutMillis,
-    idleTimeoutMillis: Number(options.idleTimeoutMillis ?? process.env.PG_IDLE_TIMEOUT_MS ?? 30000),
+    idleTimeoutMillis: Number(
+      options.idleTimeoutMillis ?? process.env.PG_IDLE_TIMEOUT_MS ?? (isServerless ? 5000 : 30000)
+    ),
+    ...(options.allowExitOnIdle !== undefined
+      ? { allowExitOnIdle: Boolean(options.allowExitOnIdle) }
+      : isServerless
+        ? { allowExitOnIdle: true }
+        : {}),
     connectionTimeoutMillis,
     statement_timeout: Number(options.statementTimeoutMs ?? process.env.PG_STATEMENT_TIMEOUT_MS ?? 10000),
     application_name: options.applicationName || 'youpi-pg-payment-api',

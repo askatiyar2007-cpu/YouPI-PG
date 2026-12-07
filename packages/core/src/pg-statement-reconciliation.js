@@ -7,7 +7,7 @@ import {
   PgPaymentOrderRepository,
   PgObservationRepository,
   newId
-} from '@youpi/db';
+} from '@youpi/db/pg';
 import { parseStatementCsv, MAX_STATEMENT_BYTES, MAX_STATEMENT_ROWS } from './statement-parser.js';
 import { calendarDateInIndia, STATEMENT_POSTING_DAYS } from './statement-reconciliation.js';
 

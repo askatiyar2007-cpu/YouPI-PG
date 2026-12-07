@@ -167,23 +167,70 @@ export class HttpServer {
    * Parses JSON body from request.
    */
   static async parseBody(req) {
+    if (req.rawBody !== undefined && Buffer.isBuffer(req.rawBody)) {
+      req.rawBody = req.rawBody.toString('utf8');
+    }
     if (req.parsedBody !== undefined) {
+      if (req.rawBody === undefined && !req._rawBodyMissing) {
+        req._rawBodyMissing = true;
+      }
       return req.parsedBody;
     }
+    if (req.readableEnded) {
+      if (typeof req.body === 'string' || Buffer.isBuffer(req.body)) {
+        const rawStr = Buffer.isBuffer(req.body) ? req.body.toString('utf8') : req.body;
+        req.rawBody = rawStr;
+        if (!rawStr.trim()) {
+          req.parsedBody = {};
+          return req.parsedBody;
+        }
+        try {
+          req.parsedBody = JSON.parse(rawStr);
+          return req.parsedBody;
+        } catch {
+          throw new Error('Malformed JSON body');
+        }
+      }
+      if (req.body && typeof req.body === 'object') {
+        req.parsedBody = req.body;
+        if (typeof req.rawBody !== 'string') {
+          req._rawBodyMissing = true;
+        }
+        return req.parsedBody;
+      }
+      if (typeof req.rawBody !== 'string') {
+        req.rawBody = '';
+      }
+      if (!req.rawBody.trim()) {
+        req.parsedBody = {};
+        return req.parsedBody;
+      }
+      try {
+        req.parsedBody = JSON.parse(req.rawBody);
+        return req.parsedBody;
+      } catch {
+        throw new Error('Malformed JSON body');
+      }
+    }
     return new Promise((resolve, reject) => {
-      let body = '';
+      const chunks = [];
+      let totalBytes = 0;
       let tooLarge = false;
       req.on('data', chunk => {
         if (tooLarge) return;
-        body += chunk;
-        if (body.length > 2 * 1024 * 1024) { // 2MB limit
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        totalBytes += buf.length;
+        if (totalBytes > 2 * 1024 * 1024) { // 2MB limit
           tooLarge = true;
-          body = '';
+          chunks.length = 0;
           reject(new Error('Payload Too Large'));
+          return;
         }
+        chunks.push(buf);
       });
       req.on('end', () => {
         if (tooLarge) return;
+        const body = Buffer.concat(chunks).toString('utf8');
         req.rawBody = body;
         if (!body.trim()) {
           req.parsedBody = {};

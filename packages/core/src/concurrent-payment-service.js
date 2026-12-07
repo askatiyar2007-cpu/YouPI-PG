@@ -22,7 +22,7 @@ import {
   IdempotencyConflictError,
   InvalidStateTransitionError,
   DuplicateUtrError
-} from '@youpi/db';
+} from '@youpi/db/pg';
 import { PaymentProviderRegistry } from './providers/provider-registry.js';
 import { CashfreePgProvider } from './providers/cashfree-pg.provider.js';
 
@@ -1182,6 +1182,7 @@ export class ConcurrentPaymentService {
     externalEventId = null,
     amountPaise,
     utrNormalized = null,
+    utr = null,
     upiTrRef = null,
     senderVpa = null,
     observedAt = new Date(),
@@ -1193,7 +1194,8 @@ export class ConcurrentPaymentService {
       throw new DomainError('Observation amountPaise must be > 0', 'INVALID_AMOUNT', 400);
     }
 
-    const cleanUtr = utrNormalized ? String(utrNormalized).trim().toUpperCase() : null;
+    const rawUtrInput = utrNormalized ?? utr ?? null;
+    const cleanUtr = rawUtrInput ? String(rawUtrInput).trim().toUpperCase() : null;
     const cleanTr = upiTrRef ? String(upiTrRef).trim() : null;
     const obsDate = observedAt instanceof Date ? observedAt : new Date(observedAt);
     const computedFingerprint =

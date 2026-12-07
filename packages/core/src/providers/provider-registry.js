@@ -1,4 +1,4 @@
-import { DomainError } from '@youpi/db';
+import { DomainError } from '@youpi/db/pg';
 
 const DEFAULT_CASHFREE_SANDBOX_URL = 'https://sandbox.cashfree.com/pg';
 const DEFAULT_CASHFREE_PROD_URL = 'https://api.cashfree.com/pg';

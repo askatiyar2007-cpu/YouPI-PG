@@ -6,7 +6,7 @@ import {
   PgObservationRepository,
   PgBackgroundJobRepository,
   PgObserverInfraRepository
-} from '@youpi/db';
+} from '@youpi/db/pg';
 import { validateProductionSecrets } from '@youpi/common';
 import {
   ConcurrentPaymentService,
@@ -14,7 +14,7 @@ import {
   PgStatementReconciliationService,
   CentralGmailObserverService,
   AndroidObserverService
-} from '@youpi/core';
+} from '@youpi/core/pg';
 import { HttpServer } from './server.js';
 import { registerV2PaymentRoutes } from './routes/v2-payments.routes.js';
 import { registerV2MerchantRoutes } from './routes/v2-merchants.routes.js';

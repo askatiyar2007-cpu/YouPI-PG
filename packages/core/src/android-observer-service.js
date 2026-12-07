@@ -6,7 +6,7 @@ import {
   isAllowedNotificationPackage,
   ALLOWED_NOTIFICATION_PACKAGES
 } from '@youpi/common';
-import { DomainError, PgObserverInfraRepository, PgMerchantRepository } from '@youpi/db';
+import { DomainError, PgObserverInfraRepository, PgMerchantRepository } from '@youpi/db/pg';
 import { BankSmsParser, extractBankUtrAndTrRef } from './bank-sms-parser.js';
 
 export const PLAY_STORE_COMPLIANCE_DISCLOSURE = Object.freeze({
@@ -275,7 +275,7 @@ export class AndroidObserverService {
       source: obsSource,
       externalEventId: extId,
       amountPaise: parsed.amountPaise,
-      utr,
+      utrNormalized: utr,
       upiTrRef,
       senderVpa: body?.senderVpa || parsed.senderVpa || null,
       observedAt: parsed.observedAt,

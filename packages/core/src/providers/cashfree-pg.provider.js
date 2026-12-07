@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { safeEqual } from '@youpi/common';
-import { DomainError } from '@youpi/db';
+import { DomainError } from '@youpi/db/pg';
 
 export function paiseToRupeesNumber(amountPaise) {
   const big = typeof amountPaise === 'bigint' ? amountPaise : BigInt(String(amountPaise));

@@ -323,6 +323,23 @@ export class PgObserverInfraRepository {
 
   // ── Persistent Processed Observer Message Deduplication ─────────────────────────────────────
 
+  async filterProcessedObserverMessageIds({ receivingAccountId, source, externalMessageIds }, client = null) {
+    const cleanSource = String(source || '').trim().toUpperCase();
+    const cleanIds = Array.isArray(externalMessageIds)
+      ? Array.from(new Set(externalMessageIds.map((id) => String(id || '').trim()).filter(Boolean)))
+      : [];
+    if (!cleanSource || !receivingAccountId || cleanIds.length === 0) {
+      return new Set();
+    }
+    const rows = await this.db.queryAll(
+      `SELECT external_message_id FROM observer_processed_messages
+       WHERE receiving_account_id = $1 AND source = $2 AND external_message_id = ANY($3::text[])`,
+      [receivingAccountId, cleanSource, cleanIds],
+      client
+    );
+    return new Set(rows.map((r) => String(r.external_message_id)));
+  }
+
   async claimObserverProcessedMessage({ merchantId, receivingAccountId, source, externalMessageId }, client = null) {
     const cleanSource = String(source || '').trim().toUpperCase();
     const cleanExtId = String(externalMessageId || '').trim();

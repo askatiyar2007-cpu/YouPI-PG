@@ -1111,11 +1111,57 @@ export class InMemoryPostgresPool {
       return { rows: [clone(row)] };
     }
 
+    if (cleanSql.startsWith("UPDATE background_jobs SET status = 'DEAD_LETTER', locked_by = NULL")) {
+      const nowMs = Date.now();
+      const deadLettered = [];
+      for (const jobCur of [...db.background_jobs.values()]) {
+        if (
+          jobCur.status === 'LOCKED' &&
+          jobCur.locked_until &&
+          jobCur.locked_until.getTime() <= nowMs &&
+          Number(jobCur.attempts) >= Number(jobCur.max_attempts)
+        ) {
+          const job = cow(db.background_jobs, jobCur.id);
+          job.status = 'DEAD_LETTER';
+          job.locked_by = null;
+          job.locked_until = null;
+          job.last_error = job.last_error || 'Previous worker lease expired at max attempts';
+          job.updated_at = new Date();
+          deadLettered.push({ id: job.id });
+        }
+      }
+      return { rows: deadLettered };
+    }
+
+    if (cleanSql.startsWith("UPDATE background_jobs SET status = 'PENDING', locked_by = NULL, locked_until = NULL, attempts = GREATEST")) {
+      const ids = new Set(Array.isArray(params[0]) ? params[0] : []);
+      const workerId = params[1];
+      const released = [];
+      for (const id of ids) {
+        const jobCur = db.background_jobs.get(id);
+        if (jobCur && jobCur.status === 'LOCKED' && jobCur.locked_by === workerId) {
+          const job = cow(db.background_jobs, id);
+          job.status = 'PENDING';
+          job.locked_by = null;
+          job.locked_until = null;
+          job.attempts = Math.max(0, Number(job.attempts || 0) - 1);
+          job.updated_at = new Date();
+          released.push({ id: job.id });
+        }
+      }
+      return { rows: released };
+    }
+
     if (cleanSql.startsWith("UPDATE background_jobs SET status = 'PENDING', locked_by = NULL")) {
       const nowMs = Date.now();
       const reclaimed = [];
       for (const jobCur of [...db.background_jobs.values()]) {
-        if (jobCur.status === 'LOCKED' && jobCur.locked_until && jobCur.locked_until.getTime() <= nowMs) {
+        if (
+          jobCur.status === 'LOCKED' &&
+          jobCur.locked_until &&
+          jobCur.locked_until.getTime() <= nowMs &&
+          Number(jobCur.attempts) < Number(jobCur.max_attempts)
+        ) {
           const job = cow(db.background_jobs, jobCur.id);
           job.status = 'PENDING';
           job.locked_by = null;
@@ -1459,6 +1505,18 @@ export class InMemoryPostgresPool {
     }
 
     // OBSERVER PROCESSED MESSAGES
+    if (cleanSql.startsWith('SELECT external_message_id FROM observer_processed_messages')) {
+      const [receiving_account_id, source, ids] = params;
+      const wanted = new Set(Array.isArray(ids) ? ids : []);
+      const rows = [];
+      for (const extId of wanted) {
+        if (db.observer_processed_by_key.has(`${receiving_account_id}::${source}::${extId}`)) {
+          rows.push({ external_message_id: extId });
+        }
+      }
+      return { rows };
+    }
+
     if (cleanSql.startsWith('INSERT INTO observer_processed_messages')) {
       const [id, merchant_id, receiving_account_id, source, external_message_id] = params;
       const key = `${receiving_account_id}::${source}::${external_message_id}`;

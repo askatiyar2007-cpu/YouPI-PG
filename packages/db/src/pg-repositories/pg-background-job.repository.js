@@ -12,6 +12,7 @@ export class PgBackgroundJobRepository {
   constructor(pgDb) {
     this.db = pgDb;
     this.lastReclaimedCount = 0;
+    this.lastDeadLetteredExpiredCount = 0;
   }
 
   async enqueueJob(
@@ -38,7 +39,24 @@ export class PgBackgroundJobRepository {
    */
   async claimNextBatch({ workerId, jobTypes = null, limit = 10, leaseSeconds = 30 }) {
     return this.db.withTransaction(async (client) => {
-      // Recover crashed worker leases without dropping or duplicating jobs
+      // Dead-letter expired leases that already exhausted retry budget so crashed jobs cannot loop forever
+      const deadLetteredExpired = await this.db.queryAll(
+        `UPDATE background_jobs
+         SET status = 'DEAD_LETTER',
+             locked_by = NULL,
+             locked_until = NULL,
+             last_error = COALESCE(last_error, 'Previous worker lease expired at max attempts'),
+             updated_at = NOW()
+         WHERE status = 'LOCKED'
+           AND locked_until <= NOW()
+           AND attempts >= max_attempts
+         RETURNING id`,
+        [],
+        client
+      );
+      this.lastDeadLetteredExpiredCount = deadLetteredExpired.length;
+
+      // Recover crashed worker leases without dropping or duplicating remaining retries
       const reclaimedRows = await this.db.queryAll(
         `UPDATE background_jobs
          SET status = 'PENDING',
@@ -48,6 +66,7 @@ export class PgBackgroundJobRepository {
              updated_at = NOW()
          WHERE status = 'LOCKED'
            AND locked_until <= NOW()
+           AND attempts < max_attempts
          RETURNING id`,
         [],
         client
@@ -84,6 +103,25 @@ export class PgBackgroundJobRepository {
 
       return claimed;
     }, { idempotent: true });
+  }
+
+  async releaseUnstartedJobs(jobIds, workerId, client = null) {
+    const cleanIds = Array.isArray(jobIds) ? jobIds.map((id) => String(id || '').trim()).filter(Boolean) : [];
+    if (cleanIds.length === 0) return [];
+    return this.db.queryAll(
+      `UPDATE background_jobs
+       SET status = 'PENDING',
+           locked_by = NULL,
+           locked_until = NULL,
+           attempts = GREATEST(0, attempts - 1),
+           updated_at = NOW()
+       WHERE id = ANY($1::text[])
+         AND status = 'LOCKED'
+         AND locked_by = $2
+       RETURNING id`,
+      [cleanIds, workerId],
+      client
+    );
   }
 
   async completeJob(jobId, workerId, client = null) {

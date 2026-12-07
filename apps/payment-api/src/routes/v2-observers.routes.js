@@ -1,6 +1,6 @@
 import { URL } from 'node:url';
 import { HttpServer } from '../server.js';
-import { AndroidObserverService } from '@youpi/core';
+import { AndroidObserverService } from '@youpi/core/pg';
 import {
   authenticateMerchantRequest,
   merchantHasWriteScope,
@@ -66,7 +66,14 @@ export function registerV2ObserverRoutes(
   }
 
   async function requireSignedAndroidDevice(req, res, routePath) {
-    const rawBody = req.rawBody ?? '';
+    if (req._rawBodyMissing || typeof req.rawBody !== 'string') {
+      HttpServer.json(res, 400, {
+        error: 'Exact raw request body is required for Android device HMAC verification',
+        code: 'RAW_BODY_UNAVAILABLE'
+      });
+      return null;
+    }
+    const rawBody = req.rawBody;
     const deviceId = req.headers['x-device-id'] ? String(req.headers['x-device-id']).trim() : '';
     const timestamp = req.headers['x-device-timestamp'] || req.headers['x-timestamp'] || '';
     const signature = req.headers['x-device-signature'] || req.headers['x-signature'] || '';
@@ -200,17 +207,29 @@ export function registerV2ObserverRoutes(
     }
   });
 
-  server.post('/api/v2/observers/gmail/poll-all', async (req, res) => {
+  async function handleGmailPollAll(req, res) {
     try {
       if (!isCronOrAdminAuthorized(req)) {
         return HttpServer.json(res, 401, { error: 'Admin or CRON_SECRET required', code: 'AUTH_REQUIRED' });
       }
-      const summary = await gmailObserverService.pollAllActive({ staleAfterSeconds: 30, limit: 25 });
+      const maxAccounts = req.query?.limit ? Math.max(1, Math.min(25, Number(req.query.limit))) : 10;
+      const timeBudgetMs = req.query?.timeBudgetMs
+        ? Math.max(1000, Math.min(50000, Number(req.query.timeBudgetMs)))
+        : 25000;
+      const summary = await gmailObserverService.pollAllActive({
+        staleAfterSeconds: 30,
+        limit: maxAccounts,
+        maxMessagesPerAccount: 15,
+        timeBudgetMs
+      });
       return HttpServer.json(res, 200, { ok: true, ...summary });
     } catch (err) {
       return handleV2RouteError(res, err);
     }
-  });
+  }
+
+  server.get('/api/v2/observers/gmail/poll-all', handleGmailPollAll);
+  server.post('/api/v2/observers/gmail/poll-all', handleGmailPollAll);
 
   // ── Google Play-Compliant Android Companion / Sideload SMS V2 ───────────────────────────────
 

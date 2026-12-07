@@ -7,7 +7,7 @@ import {
   DomainError,
   ServiceUnavailableError,
   classifyPostgresError
-} from '@youpi/db';
+} from '@youpi/db/pg';
 import { HttpServer } from '../server.js';
 
 export function getBearerToken(req) {

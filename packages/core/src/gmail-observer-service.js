@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { ActorRole } from '@youpi/common';
-import { DomainError, PgObserverInfraRepository, PgMerchantRepository } from '@youpi/db';
+import { DomainError, PgObserverInfraRepository, PgMerchantRepository } from '@youpi/db/pg';
 import { BankEmailParser } from './bank-email-parser.js';
 import { extractBankUtrAndTrRef } from './bank-sms-parser.js';
 
@@ -397,7 +397,9 @@ export class CentralGmailObserverService {
     };
   }
 
-  async pollAccount({ merchantId, receivingAccountId, maxMessages = 15 }) {
+  async pollAccount({ merchantId, receivingAccountId, maxMessages = 15, timeBudgetMs = 0 }) {
+    const budgetMs = Math.max(0, Number(timeBudgetMs || 0));
+    const deadlineMs = budgetMs > 0 ? Date.now() + budgetMs : null;
     const refreshed = await this._refreshAccessToken(merchantId, receivingAccountId);
     if (!refreshed) {
       return {
@@ -436,13 +438,33 @@ export class CentralGmailObserverService {
 
     const listJson = await listRes.json().catch(() => ({}));
     const messageRefs = Array.isArray(listJson?.messages) ? listJson.messages : [];
+    const candidateIds = messageRefs
+      .map((ref) => (ref?.id ? String(ref.id).trim() : ''))
+      .filter(Boolean);
+
+    const alreadyProcessed =
+      typeof this.observerInfraRepo?.filterProcessedObserverMessageIds === 'function' && candidateIds.length > 0
+        ? await this.observerInfraRepo.filterProcessedObserverMessageIds({
+            receivingAccountId,
+            source: 'GMAIL',
+            externalMessageIds: candidateIds
+          })
+        : new Set();
+
     let observedCount = 0;
     let ignoredCount = 0;
     let duplicateCount = 0;
+    let timedOutBudget = false;
 
-    for (const ref of messageRefs) {
-      const msgId = ref?.id ? String(ref.id).trim() : '';
-      if (!msgId) continue;
+    for (const msgId of candidateIds) {
+      if (deadlineMs && Date.now() >= deadlineMs) {
+        timedOutBudget = true;
+        break;
+      }
+      if (alreadyProcessed.has(msgId)) {
+        duplicateCount += 1;
+        continue;
+      }
 
       const msgRes = await fetchFn(
         `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(msgId)}?format=full`,
@@ -495,7 +517,7 @@ export class CentralGmailObserverService {
         source: 'GMAIL',
         externalEventId: `gmail:${msgId}`,
         amountPaise: parsed.amountPaise,
-        utr,
+        utrNormalized: utr,
         upiTrRef,
         senderVpa: parsed.senderVpa || null,
         observedAt: parsed.observedAt,
@@ -519,20 +541,37 @@ export class CentralGmailObserverService {
       observedCount,
       ignoredCount,
       duplicateCount,
+      timedOutBudget,
       connection
     };
   }
 
-  async pollAllActive({ staleAfterSeconds = 45, limit = 25 } = {}) {
-    const due = await this.observerInfraRepo.listPollableGmailConnections({ staleAfterSeconds, limit });
+  async pollAllActive({ staleAfterSeconds = 45, limit = 25, maxMessagesPerAccount = 15, timeBudgetMs = 0 } = {}) {
+    const defaultBudget =
+      Number(timeBudgetMs || 0) > 0
+        ? Number(timeBudgetMs)
+        : process.env.VERCEL
+          ? 25000
+          : 0;
+    const deadlineMs = defaultBudget > 0 ? Date.now() + defaultBudget : null;
+    const effectiveLimit = Math.max(1, Math.min(50, Number(limit || 25)));
+    const due = await this.observerInfraRepo.listPollableGmailConnections({ staleAfterSeconds, limit: effectiveLimit });
     let polledAccounts = 0;
     let totalObserved = 0;
     let errors = 0;
+    let timedOutBudget = false;
     for (const conn of due) {
+      if (deadlineMs && Date.now() >= deadlineMs) {
+        timedOutBudget = true;
+        break;
+      }
+      const remainingMs = deadlineMs ? Math.max(1000, deadlineMs - Date.now()) : 0;
       try {
         const res = await this.pollAccount({
           merchantId: conn.merchantId,
-          receivingAccountId: conn.receivingAccountId
+          receivingAccountId: conn.receivingAccountId,
+          maxMessages: maxMessagesPerAccount,
+          timeBudgetMs: remainingMs
         });
         polledAccounts += 1;
         totalObserved += Number(res.observedCount || 0);
@@ -543,7 +582,7 @@ export class CentralGmailObserverService {
         }).catch(() => {});
       }
     }
-    return { dueCount: due.length, polledAccounts, totalObserved, errors };
+    return { dueCount: due.length, polledAccounts, totalObserved, errors, timedOutBudget };
   }
 
   async disconnectAccount({ merchantId, receivingAccountId, actorId = null, reason = 'USER_DISCONNECTED' }) {
