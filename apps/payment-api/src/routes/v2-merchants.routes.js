@@ -1,4 +1,5 @@
 import { ActorRole } from '@youpi/common';
+import { DomainError } from '@youpi/db/pg';
 import { HttpServer } from '../server.js';
 import {
   isAdminTokenPresent,
@@ -97,6 +98,30 @@ export function registerV2MerchantRoutes(
         const raInput = body.receivingAccount || body.primaryReceivingAccount || null;
         if (raInput || body.vpa) {
           const src = raInput || body;
+          if (
+            src.providerConfig !== undefined ||
+            src.providerCredentials !== undefined ||
+            body.providerConfig !== undefined ||
+            body.providerCredentials !== undefined
+          ) {
+            throw new DomainError(
+              'providerConfig and providerCredentials are not accepted during initial merchant provisioning',
+              'INVALID_REQUEST',
+              400
+            );
+          }
+          if (src.paymentMode !== undefined && src.paymentMode !== null) {
+            const normalizedMode = String(src.paymentMode).trim().toUpperCase();
+            if (normalizedMode !== 'DIRECT_UPI' && normalizedMode !== 'CASHFREE_PG') {
+              throw new DomainError(`Invalid paymentMode: ${src.paymentMode}`, 'INVALID_REQUEST', 400);
+            }
+          }
+          if (src.providerEnvironment !== undefined && src.providerEnvironment !== null) {
+            const normalizedEnv = String(src.providerEnvironment).trim().toUpperCase();
+            if (normalizedEnv !== 'SANDBOX' && normalizedEnv !== 'LIVE') {
+              throw new DomainError(`Invalid providerEnvironment: ${src.providerEnvironment}`, 'INVALID_REQUEST', 400);
+            }
+          }
           receivingAccount = await merchantRepo.createReceivingAccount(
             {
               merchantId: created.id,
@@ -107,7 +132,11 @@ export function registerV2MerchantRoutes(
               bankAccountLast4: src.bankAccountLast4 || null,
               isActive: src.isActive !== undefined ? Boolean(src.isActive) : true,
               isPrimary: src.isPrimary !== undefined ? Boolean(src.isPrimary) : true,
-              concurrencyMode: src.concurrencyMode || 'MULTI_ORDER'
+              concurrencyMode: src.concurrencyMode || 'MULTI_ORDER',
+              ...(src.paymentMode !== undefined ? { paymentMode: src.paymentMode } : {}),
+              ...(src.providerEnvironment !== undefined
+                ? { providerEnvironment: src.providerEnvironment }
+                : {})
             },
             client
           );
@@ -138,7 +167,9 @@ export function registerV2MerchantRoutes(
             details: {
               hasWebhookUrl: Boolean(created.webhookUrl),
               issuedCredentialId: credential?.credentialId || null,
-              initialReceivingAccountId: receivingAccount?.id || null
+              initialReceivingAccountId: receivingAccount?.id || null,
+              receivingAccountPaymentMode: receivingAccount?.paymentMode || null,
+              receivingAccountProviderEnvironment: receivingAccount?.providerEnvironment || null
             }
           },
           client

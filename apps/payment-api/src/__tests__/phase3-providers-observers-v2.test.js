@@ -918,4 +918,164 @@ describe('Phase 3 V2: Cashfree PG + Easy Split, Central Gmail OAuth Observer V2 
       await new Promise((r) => webhookSink.close(r));
     }
   });
+
+  test('5. Initial merchant provisioning persists explicit providerEnvironment (LIVE/SANDBOX) and paymentMode while preserving safe omitted-field defaults and validation', async () => {
+    applyTestEnv();
+    const memPool = new InMemoryPostgresPool();
+    const pgDb = new PgDatabase({ pool: memPool });
+    const instance = await startHttpApp({
+      pgDb,
+      enforceProductionSecrets: false,
+      startWorkerLoop: false,
+      serverOptions: { disableRateLimit: true }
+    });
+
+    try {
+      // A. Explicit LIVE + DIRECT_UPI persists cleanly on initial merchant creation
+      const liveCreateRes = await fetch(`${instance.baseUrl}/api/v2/admin/merchants`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${TEST_ADMIN_TOKEN}` },
+        body: JSON.stringify({
+          name: 'StayKosh LIVE Hostel',
+          receivingAccount: {
+            label: 'Primary Rent UPI',
+            vpa: 'live.hostel@ybl',
+            payeeName: 'Live Hostel',
+            paymentMode: 'DIRECT_UPI',
+            providerEnvironment: 'LIVE'
+          },
+          initialCredential: { environment: 'LIVE', scopes: ['payments:read', 'payments:write'] }
+        })
+      });
+      assert.equal(liveCreateRes.status, 201);
+      const liveCreateJson = await liveCreateRes.json();
+      assert.equal(liveCreateJson.credential.environment, 'LIVE');
+      assert.equal(liveCreateJson.receivingAccount.paymentMode, 'DIRECT_UPI');
+      assert.equal(liveCreateJson.receivingAccount.providerEnvironment, 'LIVE');
+
+      const liveVerifyAdminRes = await fetch(
+        `${instance.baseUrl}/api/v2/admin/merchants/${liveCreateJson.merchant.id}/receiving-accounts/${liveCreateJson.receivingAccount.id}`,
+        { headers: { Authorization: `Bearer ${TEST_ADMIN_TOKEN}` } }
+      );
+      assert.equal(liveVerifyAdminRes.status, 200);
+      const liveVerifyAdminJson = await liveVerifyAdminRes.json();
+      assert.equal(liveVerifyAdminJson.receivingAccount.providerEnvironment, 'LIVE');
+      assert.equal(liveVerifyAdminJson.receivingAccount.paymentMode, 'DIRECT_UPI');
+
+      const liveVerifyMerchRes = await fetch(
+        `${instance.baseUrl}/api/v2/merchant/receiving-accounts/${liveCreateJson.receivingAccount.id}`,
+        { headers: { 'X-Merchant-Key': liveCreateJson.credential.apiKey } }
+      );
+      assert.equal(liveVerifyMerchRes.status, 200);
+      const liveVerifyMerchJson = await liveVerifyMerchRes.json();
+      assert.equal(liveVerifyMerchJson.receivingAccount.providerEnvironment, 'LIVE');
+      assert.equal(liveVerifyMerchJson.receivingAccount.merchantId, liveCreateJson.merchant.id);
+
+      // B. Explicit SANDBOX is NOT silently upgraded to LIVE even when credential environment is LIVE
+      const sbxCreateRes = await fetch(`${instance.baseUrl}/api/v2/admin/merchants`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${TEST_ADMIN_TOKEN}` },
+        body: JSON.stringify({
+          name: 'Explicit Sandbox Hostel',
+          receivingAccount: {
+            label: 'Cashfree Sandbox RA',
+            vpa: 'sandbox.cf@okicici',
+            payeeName: 'Sandbox CF',
+            paymentMode: 'CASHFREE_PG',
+            providerEnvironment: 'SANDBOX'
+          },
+          initialCredential: { environment: 'LIVE' }
+        })
+      });
+      assert.equal(sbxCreateRes.status, 201);
+      const sbxCreateJson = await sbxCreateRes.json();
+      assert.equal(sbxCreateJson.credential.environment, 'LIVE');
+      assert.equal(sbxCreateJson.receivingAccount.paymentMode, 'CASHFREE_PG');
+      assert.equal(sbxCreateJson.receivingAccount.providerEnvironment, 'SANDBOX');
+
+      // C. Omitting providerEnvironment and paymentMode preserves safe defaults (SANDBOX + DIRECT_UPI)
+      const omitCreateRes = await fetch(`${instance.baseUrl}/api/v2/admin/merchants`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${TEST_ADMIN_TOKEN}` },
+        body: JSON.stringify({
+          name: 'Omitted Defaults Hostel',
+          receivingAccount: {
+            label: 'Default VPA',
+            vpa: 'defaults@okicici',
+            payeeName: 'Default Hostel'
+          },
+          initialCredential: { environment: 'LIVE' }
+        })
+      });
+      assert.equal(omitCreateRes.status, 201);
+      const omitCreateJson = await omitCreateRes.json();
+      assert.equal(omitCreateJson.credential.environment, 'LIVE');
+      assert.equal(omitCreateJson.receivingAccount.paymentMode, 'DIRECT_UPI');
+      assert.equal(omitCreateJson.receivingAccount.providerEnvironment, 'SANDBOX');
+
+      // D. PATCH upgrades SANDBOX -> LIVE cleanly while preserving merchantId and VPA
+      const patchRes = await fetch(
+        `${instance.baseUrl}/api/v2/admin/merchants/${omitCreateJson.merchant.id}/receiving-accounts/${omitCreateJson.receivingAccount.id}`,
+        {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${TEST_ADMIN_TOKEN}` },
+          body: JSON.stringify({ providerEnvironment: 'LIVE', paymentMode: 'DIRECT_UPI' })
+        }
+      );
+      assert.equal(patchRes.status, 200);
+      const patchJson = await patchRes.json();
+      assert.equal(patchJson.receivingAccount.providerEnvironment, 'LIVE');
+      assert.equal(patchJson.receivingAccount.paymentMode, 'DIRECT_UPI');
+      assert.equal(patchJson.receivingAccount.vpa, 'defaults@okicici');
+      assert.equal(patchJson.receivingAccount.merchantId, omitCreateJson.merchant.id);
+
+      // E. Validation rejects invalid/empty providerEnvironment, invalid paymentMode, and unexpected providerConfig/providerCredentials cleanly (HTTP 400)
+      for (const badBody of [
+        { name: 'Bad Env', receivingAccount: { label: 'Primary', vpa: 'bad1@okicici', providerEnvironment: 'PROD' } },
+        { name: 'Empty Env', receivingAccount: { label: 'Primary', vpa: 'bad2@okicici', providerEnvironment: '' } },
+        { name: 'Bad Mode', receivingAccount: { label: 'Primary', vpa: 'bad3@okicici', paymentMode: 'AGGREGATOR_X' } },
+        {
+          name: 'Credential PassThrough Blocked',
+          receivingAccount: {
+            label: 'Primary',
+            vpa: 'bad4@okicici',
+            providerCredentials: { clientId: 'cf_id', clientSecret: 'cf_secret_raw' }
+          }
+        },
+        {
+          name: 'Config PassThrough Blocked',
+          receivingAccount: {
+            label: 'Primary',
+            vpa: 'bad5@okicici',
+            providerConfig: { splitVendorId: 'v1' }
+          }
+        }
+      ]) {
+        const badRes = await fetch(`${instance.baseUrl}/api/v2/admin/merchants`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${TEST_ADMIN_TOKEN}` },
+          body: JSON.stringify(badBody)
+        });
+        assert.equal(badRes.status, 400);
+        const badJson = await badRes.json();
+        assert.equal(badJson.code, 'INVALID_REQUEST');
+      }
+
+      // F. Non-admin (merchant API key or unauthenticated) cannot invoke POST /api/v2/admin/merchants
+      const unauthAdminRes = await fetch(`${instance.baseUrl}/api/v2/admin/merchants`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Merchant-Key': liveCreateJson.credential.apiKey
+        },
+        body: JSON.stringify({
+          name: 'Unauthorized Merch Attempt',
+          receivingAccount: { label: 'Primary', vpa: 'unauth@ybl', paymentMode: 'DIRECT_UPI', providerEnvironment: 'LIVE' }
+        })
+      });
+      assert.equal(unauthAdminRes.status, 401);
+    } finally {
+      await instance.close();
+    }
+  });
 });

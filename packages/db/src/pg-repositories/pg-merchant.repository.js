@@ -555,11 +555,17 @@ export class PgMerchantRepository {
     if (!VALID_CONCURRENCY_MODES.has(cleanConcurrencyMode)) {
       throw new DomainError(`Invalid concurrencyMode: ${data.concurrencyMode}`, 'INVALID_REQUEST', 400);
     }
-    const cleanPaymentMode = String(data.paymentMode || 'DIRECT_UPI').trim().toUpperCase();
+    const cleanPaymentMode =
+      data.paymentMode !== undefined && data.paymentMode !== null
+        ? String(data.paymentMode).trim().toUpperCase()
+        : 'DIRECT_UPI';
     if (!VALID_PAYMENT_MODES.has(cleanPaymentMode)) {
       throw new DomainError(`Invalid paymentMode: ${data.paymentMode}`, 'INVALID_REQUEST', 400);
     }
-    const cleanProviderEnv = String(data.providerEnvironment || 'SANDBOX').trim().toUpperCase();
+    const cleanProviderEnv =
+      data.providerEnvironment !== undefined && data.providerEnvironment !== null
+        ? String(data.providerEnvironment).trim().toUpperCase()
+        : 'SANDBOX';
     if (!VALID_PROVIDER_ENVIRONMENTS.has(cleanProviderEnv)) {
       throw new DomainError(`Invalid providerEnvironment: ${data.providerEnvironment}`, 'INVALID_REQUEST', 400);
     }
